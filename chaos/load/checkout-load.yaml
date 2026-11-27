@@ -1,0 +1,64 @@
+# In-cluster load generator: 2 checkouts/s to the api Service for __DURATION__.
+# Started by `make load`; each request is logged as "<time> <HTTP code> <seconds>".
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: checkout-load
+  namespace: demo
+  labels:
+    app: checkout-load
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: checkout-load
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: load
+          image: curlimages/curl:8.17.0
+          env:
+            - name: DURATION
+              value: "__DURATION__"
+            - name: TARGET
+              value: http://api:3000/checkout
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              # DURATION accepts 90, 90s, 5m or 1h.
+              n=${DURATION%[smh]}
+              case "$DURATION" in
+                *m) secs=$((n * 60)) ;;
+                *h) secs=$((n * 3600)) ;;
+                *)  secs=$n ;;
+              esac
+              end=$(( $(date +%s) + secs ))
+              echo "sending 2 checkouts/s to $TARGET for ${secs}s"
+              i=0
+              while [ "$(date +%s)" -lt "$end" ]; do
+                i=$((i + 1))
+                curl -s -o /dev/null -m 10 -w "$(date -u +%H:%M:%S) %{http_code} %{time_total}\n" \
+                  -X POST "$TARGET" -H 'Content-Type: application/json' \
+                  -d "{\"item\":\"load-$i\",\"amount\":$((i % 90 + 10))}" &
+                sleep 0.5
+              done
+              wait
+              echo "done: $i checkouts sent"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
