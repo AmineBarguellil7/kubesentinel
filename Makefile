@@ -8,9 +8,12 @@ TF_DIR    := infra/terraform
 ARGOCD_NS := argocd
 KUBECTL   := kubectl --context $(CONTEXT)
 DURATION  ?= 5m
+AGENT_NS  := kubesentinel
+AGENT_IMAGE := kubesentinel-agent:$(TAG)
+SECRETS_DIR ?= $(HOME)/.secrets
 
 .DEFAULT_GOAL := help
-.PHONY: help cluster-up images status gitops-status load load-stop cluster-down
+.PHONY: help cluster-up images status gitops-status agent-secrets agent-logs load load-stop cluster-down
 
 help: ## List the available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -19,7 +22,7 @@ cluster-up: ## Create the kind cluster and install Argo CD with Terraform
 	terraform -chdir=$(TF_DIR) init -input=false
 	terraform -chdir=$(TF_DIR) apply -auto-approve -input=false -var cluster_name=$(CLUSTER)
 
-images: ## Build the demo images and load them into the kind nodes
+images: ## Build the demo and agent images and load them into the kind nodes
 	@for svc in $(SERVICES); do \
 		set -e; \
 		image=kubesentinel-demo-$$svc:$(TAG); \
@@ -27,6 +30,9 @@ images: ## Build the demo images and load them into the kind nodes
 		docker build -t $$image services/demo-$$svc; \
 		kind load docker-image $$image --name $(CLUSTER); \
 	done
+	@echo "==> $(AGENT_IMAGE)"
+	docker build -t $(AGENT_IMAGE) agent
+	kind load docker-image $(AGENT_IMAGE) --name $(CLUSTER)
 
 status: ## Show nodes and the demo deployments, pods and services
 	$(KUBECTL) get nodes
@@ -34,6 +40,26 @@ status: ## Show nodes and the demo deployments, pods and services
 
 gitops-status: ## Show the Argo CD applications (sync and health)
 	$(KUBECTL) -n $(ARGOCD_NS) get applications -o wide
+
+# The Secret is built from the files in $(SECRETS_DIR) and applied straight to the cluster: it is
+# never written to disk or Git. $$(cat f) strips the trailing newline; <(...) keeps the values out of
+# the process list. Restarting the pod makes it read the new values (envFrom is read at start).
+agent-secrets: SHELL := /bin/bash
+agent-secrets: ## Create/update Secret kubesentinel-agent from ~/.secrets (never in Git)
+	@for f in groq_api_key slack_bot_token slack_app_token slack_channel_id; do \
+		test -s $(SECRETS_DIR)/$$f || { echo "missing or empty: $(SECRETS_DIR)/$$f"; exit 1; }; \
+	done
+	@$(KUBECTL) get namespace $(AGENT_NS) >/dev/null 2>&1 || $(KUBECTL) create namespace $(AGENT_NS)
+	@$(KUBECTL) -n $(AGENT_NS) create secret generic kubesentinel-agent \
+		--from-file=GROQ_API_KEY=<(printf '%s' "$$(cat $(SECRETS_DIR)/groq_api_key)") \
+		--from-file=SLACK_BOT_TOKEN=<(printf '%s' "$$(cat $(SECRETS_DIR)/slack_bot_token)") \
+		--from-file=SLACK_APP_TOKEN=<(printf '%s' "$$(cat $(SECRETS_DIR)/slack_app_token)") \
+		--from-file=SLACK_CHANNEL_ID=<(printf '%s' "$$(cat $(SECRETS_DIR)/slack_channel_id)") \
+		--dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@$(KUBECTL) -n $(AGENT_NS) delete pod -l app=agent --ignore-not-found >/dev/null
+
+agent-logs: ## Follow the agent's logs
+	$(KUBECTL) -n $(AGENT_NS) logs -f deploy/agent --tail=100
 
 load: ## Send 2 checkouts/s to api from inside the cluster for DURATION (default 5m)
 	$(KUBECTL) -n $(NAMESPACE) delete job checkout-load --ignore-not-found --wait
