@@ -1,4 +1,4 @@
-"""LangGraph pipeline for a firing alert group: gather_evidence -> diagnose -> notify."""
+"""LangGraph pipeline for a new incident: gather_evidence -> diagnose -> propose_fix -> notify."""
 
 from __future__ import annotations
 
@@ -8,57 +8,68 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from .alertmanager import AlertGroup
 from .config import Settings
-from .diagnose import diagnose
+from .diagnose import Diagnosis, diagnose, make_structured_llm
 from .evidence import collect_evidence, format_evidence
+from .fix import propose_fix
+from .github import GitHub
+from .incident import Incident
 from .notifier import SlackNotifier
+from .review import FixProposal
 
 log = logging.getLogger(__name__)
 
 
 class State(TypedDict, total=False):
-    group: AlertGroup
+    incident: Incident
     evidence: dict[str, Any]
-    evidence_text: str
-    diagnosis: dict | None
-    diagnosis_error: str | None
-    slack_ts: str
 
 
-def build_graph(settings: Settings, notifier: SlackNotifier):
+def build_graph(settings: Settings, notifier: SlackNotifier, gh: GitHub | None):
+    def llm(schema):
+        return lambda: make_structured_llm(schema, api_key=settings.groq_api_key, model=settings.groq_model)
+
     def gather_evidence(state: State) -> State:
-        group = state["group"]
-        ev = collect_evidence(settings.target_namespace, group.affected_services(), settings.prometheus_url)
-        text = format_evidence(ev)
-        log.info("evidence: alert=%s services=%s chars=%d errors=%d",
-                 group.alertname, ev["focus_services"], len(text), len(ev["errors"]))
-        return {"evidence": ev, "evidence_text": text}
+        inc = state["incident"]
+        ev = collect_evidence(settings.target_namespace, inc.affected_services(), settings.prometheus_url)
+        inc.evidence_text = format_evidence(ev)
+        log.info("evidence: incident=%s services=%s chars=%d errors=%d",
+                 inc.id, ev["focus_services"], len(inc.evidence_text), len(ev["errors"]))
+        return {"evidence": ev}
 
     def diagnose_node(state: State) -> State:
-        group = state["group"]
+        inc = state["incident"]
         try:
-            result = diagnose(group, state["evidence_text"],
-                              api_key=settings.groq_api_key, model=settings.groq_model)
+            result = diagnose(inc.firing, state["evidence"], inc.evidence_text, llm_factory=llm(Diagnosis))
+            inc.diagnosis = result.model_dump()
+            log.info("diagnosis incident=%s: %s", inc.id, json.dumps(inc.diagnosis))
         except Exception as exc:  # LLM down, rate limited, bad output: still notify
-            reason = f"{type(exc).__name__}: {str(exc)[:150]}"
-            log.warning("diagnose failed alert=%s: %s", group.alertname, reason)
-            return {"diagnosis": None, "diagnosis_error": reason}
-        d = result.model_dump()
-        log.info("diagnosis alert=%s: %s", group.alertname, json.dumps(d))
-        return {"diagnosis": d, "diagnosis_error": None}
+            inc.diagnosis_error = f"{type(exc).__name__}: {str(exc)[:150]}"
+            log.warning("diagnose failed incident=%s: %s", inc.id, inc.diagnosis_error)
+        return {}
+
+    def propose_fix_node(state: State) -> State:
+        inc = state["incident"]
+        if not inc.diagnosis:
+            inc.fix_note = "No fix proposed without a diagnosis."
+        elif gh is None:
+            inc.fix_note = "No fix proposed: GITHUB_TOKEN is not set."
+        else:
+            propose_fix(inc, gh, llm(FixProposal))
+        return {}
 
     def notify(state: State) -> State:
-        ts = notifier.post_firing(state["group"], state.get("diagnosis"), state["evidence_text"],
-                                  state.get("diagnosis_error"), settings.groq_model)
-        return {"slack_ts": ts}
+        notifier.post_incident(state["incident"])
+        return {}
 
     g = StateGraph(State)
     g.add_node("gather_evidence", gather_evidence)
     g.add_node("diagnose", diagnose_node)
+    g.add_node("propose_fix", propose_fix_node)
     g.add_node("notify", notify)
     g.add_edge(START, "gather_evidence")
     g.add_edge("gather_evidence", "diagnose")
-    g.add_edge("diagnose", "notify")
+    g.add_edge("diagnose", "propose_fix")
+    g.add_edge("propose_fix", "notify")
     g.add_edge("notify", END)
     return g.compile()

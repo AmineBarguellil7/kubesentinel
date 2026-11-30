@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-# The demo services the agent knows about, in call order (api -> orders -> payments).
+# The demo services with HTTP metrics, in call order (api -> orders -> payments).
 DEMO_SERVICES = ("api", "orders", "payments")
 
 
@@ -53,14 +53,21 @@ class AlertGroup(BaseModel):
         return first or self.alertname
 
     def affected_services(self) -> list[str]:
-        """Demo services named by the alerts (service label, else container, else pod prefix)."""
-        found: list[str] = []
-        for alert in self.alerts:
-            labels = alert.labels
-            candidates = [labels.get("service", ""), labels.get("container", "")]
-            pod = labels.get("pod", "")
-            candidates += [svc for svc in DEMO_SERVICES if pod.startswith(svc + "-")]
-            for c in candidates:
-                if c in DEMO_SERVICES and c not in found:
-                    found.append(c)
-        return found
+        return services_from_alerts(self.alerts)
+
+
+SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
+
+
+def services_from_alerts(alerts: list[Alert]) -> list[str]:
+    """Demo services named by the alerts (service label, else container, else pod prefix)."""
+    found: list[str] = []
+    for alert in alerts:
+        labels = alert.labels
+        candidates = [labels.get("service", ""), labels.get("container", "")]
+        pod = labels.get("pod", "")
+        candidates += [svc for svc in DEMO_SERVICES if pod.startswith(svc + "-")]
+        for c in candidates:
+            if c in DEMO_SERVICES and c not in found:
+                found.append(c)
+    return found

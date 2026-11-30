@@ -5,5 +5,8 @@ langchain-core==1.8.5
 langchain-groq==1.2.1
 kubernetes==37.0.3
 slack_sdk==3.48.0
+slack_bolt==1.30.0
+aiohttp==3.14.5
+ruamel.yaml==0.19.1
 httpx==0.29.0
 pydantic==2.14.4

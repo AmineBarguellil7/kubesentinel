@@ -46,7 +46,7 @@ gitops-status: ## Show the Argo CD applications (sync and health)
 # the process list. Restarting the pod makes it read the new values (envFrom is read at start).
 agent-secrets: SHELL := /bin/bash
 agent-secrets: ## Create/update Secret kubesentinel-agent from ~/.secrets (never in Git)
-	@for f in groq_api_key slack_bot_token slack_app_token slack_channel_id; do \
+	@for f in groq_api_key slack_bot_token slack_app_token slack_channel_id github_token; do \
 		test -s $(SECRETS_DIR)/$$f || { echo "missing or empty: $(SECRETS_DIR)/$$f"; exit 1; }; \
 	done
 	@$(KUBECTL) get namespace $(AGENT_NS) >/dev/null 2>&1 || $(KUBECTL) create namespace $(AGENT_NS)
@@ -55,6 +55,7 @@ agent-secrets: ## Create/update Secret kubesentinel-agent from ~/.secrets (never
 		--from-file=SLACK_BOT_TOKEN=<(printf '%s' "$$(cat $(SECRETS_DIR)/slack_bot_token)") \
 		--from-file=SLACK_APP_TOKEN=<(printf '%s' "$$(cat $(SECRETS_DIR)/slack_app_token)") \
 		--from-file=SLACK_CHANNEL_ID=<(printf '%s' "$$(cat $(SECRETS_DIR)/slack_channel_id)") \
+		--from-file=GITHUB_TOKEN=<(printf '%s' "$$(cat $(SECRETS_DIR)/github_token)") \
 		--dry-run=client -o yaml | $(KUBECTL) apply -f -
 	@$(KUBECTL) -n $(AGENT_NS) delete pod -l app=agent --ignore-not-found >/dev/null
 

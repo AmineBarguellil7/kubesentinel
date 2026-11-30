@@ -26,3 +26,34 @@ def payload() -> dict:
             }
         ],
     }
+
+
+from pathlib import Path
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture
+def payments_yaml() -> str:
+    """apps/demo/payments.yaml from the GitOps repo (Deployment + Service)."""
+    return (FIXTURES / "payments.yaml").read_text()
+
+
+def make_group(status="firing", alerts=None, group_key='{}/{namespace="demo"}:{namespace="demo"}') -> dict:
+    alerts = alerts or [("DemoPodCrashLooping", "payments", "warning", "fp1", "2026-11-28T10:00:00Z")]
+    return {
+        "groupKey": group_key,
+        "status": status,
+        "groupLabels": {"namespace": "demo"},
+        "commonLabels": {"namespace": "demo"},
+        "alerts": [
+            {
+                "status": status,
+                "labels": {"alertname": n, "namespace": "demo", "service": svc, "severity": sev},
+                "annotations": {"summary": f"{n} on {svc}"},
+                "startsAt": start,
+                "fingerprint": fp,
+            }
+            for n, svc, sev, fp, start in alerts
+        ],
+    }

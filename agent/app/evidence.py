@@ -341,3 +341,67 @@ def format_evidence(ev: dict) -> str:
 def wrap_untrusted(text: str) -> str:
     """Delimit cluster data for the LLM; any delimiter inside the data is neutralised."""
     return f"{UNTRUSTED_OPEN}\n{_TAG_RE.sub('[removed tag]', text)}\n{UNTRUSTED_CLOSE}"
+
+
+# --------------------------------------------------------------------------------------------
+# Call chain health (deterministic, from the collected evidence)
+# --------------------------------------------------------------------------------------------
+# Request path, caller first: api -> orders -> payments, and orders -> redis.
+CALL_CHAIN = ("api", "orders", "payments", "redis")
+CALL_CHAIN_TEXT = "api -> orders -> payments, and orders -> redis"
+BAD_WAITING = {
+    "CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError",
+    "CreateContainerError", "InvalidImageName", "RunContainerError",
+}
+
+
+def chain_health(ev: dict) -> list[dict]:
+    """For each service in call-chain order: broken or ok, with the reasons.
+
+    "Broken" means the service itself is unhealthy (no pods, not ready, crashing, scrape down),
+    not merely returning errors because something it calls is broken.
+    """
+    deps = {d["name"]: d for d in ev.get("deployments", [])}
+    up = (ev.get("prometheus") or {}).get("up", {})
+    have_prom = bool(ev.get("prometheus"))
+    out = []
+    for svc in CALL_CHAIN:
+        reasons: list[str] = []
+        dep = deps.get(svc)
+        pods = [p for p in ev.get("pods", []) if p["app"] == svc]
+        if dep is None:
+            out.append({"service": svc, "status": "unknown", "reasons": ["no deployment found"]})
+            continue
+        desired = dep["replicas_desired"] or 0
+        if desired == 0:
+            reasons.append("scaled to 0 replicas")
+        elif dep["replicas_ready"] < desired:
+            reasons.append(f"ready replicas {dep['replicas_ready']}/{desired}")
+        if desired and not pods:
+            reasons.append("no pods")
+        for p in pods:
+            for c in p["containers"]:
+                if c.get("waiting") in BAD_WAITING:
+                    lt = c.get("last_termination") or {}
+                    extra = f", last terminated {lt['reason']}" if lt.get("reason") else ""
+                    reasons.append(f"pod {p['name']} {c['waiting']}{extra}")
+                elif not c["ready"] and p["phase"] == "Running":
+                    reasons.append(f"pod {p['name']} not ready")
+        if have_prom and svc in DEMO_SERVICES and desired:
+            if svc not in up:
+                reasons.append("no scrape target")
+            elif up[svc] < 1:
+                reasons.append("scrape failing")
+        out.append({"service": svc, "status": "broken" if reasons else "ok", "reasons": reasons})
+    return out
+
+
+def first_broken(health: list[dict]) -> str | None:
+    return next((h["service"] for h in health if h["status"] == "broken"), None)
+
+
+def format_chain_health(health: list[dict]) -> str:
+    return "\n".join(
+        f"- {h['service']}: {h['status'].upper()}" + (f" ({'; '.join(h['reasons'])})" if h["reasons"] else "")
+        for h in health
+    )
