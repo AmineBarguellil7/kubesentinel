@@ -32,6 +32,7 @@ class AlertGroup(BaseModel):
     common_labels: dict[str, str] = Field(default_factory=dict, alias="commonLabels")
     common_annotations: dict[str, str] = Field(default_factory=dict, alias="commonAnnotations")
     alerts: list[Alert] = Field(default_factory=list)
+    truncated_alerts: int = Field(default=0, alias="truncatedAlerts")
 
     @property
     def alertname(self) -> str:

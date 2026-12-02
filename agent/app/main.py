@@ -1,5 +1,6 @@
-"""KubeSentinel agent v2: Alertmanager webhook -> incident -> diagnosis -> fix PR -> Slack approval.
+"""KubeSentinel agent v2.1: Alertmanager webhook -> incident -> diagnosis -> fix PR -> Slack approval.
 
+Incidents are kept in SQLite; lifecycle.py follows them until they are really resolved.
 Read-only on the cluster. Changes reach main only through the merge of a PR approved in Slack.
 """
 
@@ -15,12 +16,12 @@ from pydantic import ValidationError
 
 from .alertmanager import AlertGroup
 from .config import load_settings
+from .evidence import classify, collect_evidence
 from .github import GitHub
 from .graph import build_graph
-from .incident import IncidentStore, utcnow
+from .incident import Incident, IncidentStore
+from .lifecycle import Lifecycle
 from .notifier import SlackNotifier
-from .slack_blocks import build_resolved_reply
-from .watch import watch_recovery
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("kubesentinel")
@@ -38,10 +39,11 @@ for name in ("groq_api_key", "slack_bot_token", "slack_app_token", "slack_channe
     if not getattr(settings, name):
         log.warning("%s is not set", name.upper())
 
-store = IncidentStore()
+store = IncidentStore(settings.db_path)
 notifier = SlackNotifier(settings.slack_bot_token, settings.slack_channel_id, settings.groq_model)
 gh = GitHub(settings.github_token, settings.gitops_repo, settings.gitops_base) if settings.github_token else None
-graph = build_graph(settings, notifier, gh)
+graph = build_graph(settings, notifier, gh, store.save)
+lifecycle = Lifecycle(store, notifier, gh)
 
 # One lock per alert group (a "resolved" waits for the "firing" still being processed), and one
 # global lock around new incidents, so bursts stay under the LLM's tokens-per-minute limit.
@@ -49,25 +51,43 @@ _group_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _pipeline_lock = asyncio.Lock()
 
 
-async def _on_merged(inc) -> None:
-    await watch_recovery(inc, notifier, settings.target_namespace)
+async def run_pipeline(inc: Incident, evidence: dict | None = None) -> None:
+    try:
+        async with _pipeline_lock:
+            await asyncio.to_thread(graph.invoke, {"incident": inc, "evidence": evidence or {}})
+    except Exception:  # e.g. Slack is down: the lifecycle loop posts the message later
+        log.exception("pipeline failed incident=%s", inc.id)
+        inc.dirty = True
+        store.save(inc)
+    await lifecycle.supersede_others(inc)
+
+
+async def background() -> None:
+    for inc in store.active():  # created just before a restart, never posted
+        if inc.slack_ts is None:
+            async with _group_locks[inc.group_key]:
+                await run_pipeline(inc)
+    await lifecycle.run()
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    log.info("store: %d incident(s) loaded, %d active", len(store.by_id), len(store.active()))
+    task = asyncio.create_task(background())
     handler = None
     if settings.slack_app_token and settings.slack_bot_token:
         from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 
         from .slack_app import Decisions, create_bolt_app
 
-        decisions = Decisions(store, notifier, gh, settings.approvers, _on_merged)
+        decisions = Decisions(store, lifecycle, gh, settings.approvers)
         handler = AsyncSocketModeHandler(create_bolt_app(settings.slack_bot_token, decisions), settings.slack_app_token)
         await handler.connect_async()
         log.info("slack: socket mode connected")
     else:
         log.warning("slack: socket mode disabled (no app token); buttons will not work")
     yield
+    task.cancel()
     if handler:
         await handler.close_async()
 
@@ -78,26 +98,32 @@ app = FastAPI(title="kubesentinel-agent", lifespan=lifespan)
 async def process(group: AlertGroup) -> None:
     try:
         async with _group_locks[group.group_key]:
+            inc = store.firing(group.group_key)
             if group.status == "resolved":
-                inc = store.close(group.group_key)
                 if inc is None:
-                    log.info("resolved notification for unknown incident (agent restarted?), ignored")
+                    log.info("resolved notification without a firing incident, ignored")
                     return
                 inc.update_alerts(group)
-                inc.resolved_at = utcnow()
-                await asyncio.to_thread(notifier.update_incident, inc)
-                text, blocks = build_resolved_reply(inc)
-                await asyncio.to_thread(notifier.reply, inc, text, blocks)
+                await lifecycle.alerts_cleared(inc)
                 return
-            inc, created = store.get_or_create(group)
-            changed = inc.update_alerts(group)
-            if created:
-                log.info("new incident=%s alerts=%d", inc.id, len(inc.firing))
-                async with _pipeline_lock:
-                    await asyncio.to_thread(graph.invoke, {"incident": inc})
-            elif changed:  # same incident: update its message, no new diagnosis or PR
-                log.info("incident=%s alerts changed: %d firing", inc.id, len(inc.firing))
-                await asyncio.to_thread(notifier.update_incident, inc)
+            if inc is not None:  # same incident: update its message, no new diagnosis or PR
+                if inc.update_alerts(group):
+                    log.info("incident=%s alerts changed: %d firing", inc.id, len(inc.firing))
+                    await lifecycle.publish(inc)
+                return
+            # Is it a problem we already know, or a new one? Decided from cluster state.
+            named = group.affected_services()
+            evidence = await asyncio.to_thread(
+                collect_evidence, settings.target_namespace, named, settings.prometheus_url)
+            service, cause = classify(evidence, named)
+            inc = store.to_rejoin(group.group_key, service, cause)
+            if inc is not None:
+                inc.update_alerts(group)
+                await lifecycle.refired(inc, cause)
+                return
+            inc = store.create(group, service, cause)
+            log.info("new incident=%s service=%s cause=%s alerts=%d", inc.id, service, cause, len(inc.firing))
+            await run_pipeline(inc, evidence)
     except Exception:
         log.exception("processing failed alert=%s status=%s", group.alertname, group.status)
 

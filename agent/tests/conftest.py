@@ -1,3 +1,7 @@
+import os
+
+os.environ["DB_PATH"] = ":memory:"  # app.main opens the store when it is imported
+
 import pytest
 
 
@@ -57,3 +61,29 @@ def make_group(status="firing", alerts=None, group_key='{}/{namespace="demo"}:{n
             for n, svc, sev, fp, start in alerts
         ],
     }
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.updates, self.replies, self.notices, self.replaced = [], [], [], []
+        self.down = False
+
+    def _check(self):
+        if self.down:
+            raise ConnectionError("slack is down")
+
+    def update_incident(self, inc):
+        self._check()
+        self.updates.append((inc.state, inc.status))
+
+    def reply(self, inc, text, blocks):
+        self._check()
+        self.replies.append(text)
+
+    def post_notice(self, text, blocks):
+        self._check()
+        self.notices.append(text)
+
+    def replace_message(self, ts, text, blocks):
+        self._check()
+        self.replaced.append((ts, blocks))

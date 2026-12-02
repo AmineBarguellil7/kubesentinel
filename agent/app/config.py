@@ -18,6 +18,7 @@ class Settings:
     target_namespace: str
     # Slack user IDs allowed to click Approve/Reject. Empty = anyone in the channel.
     approvers: frozenset[str]
+    db_path: str
 
 
 def load_settings() -> Settings:
@@ -35,4 +36,5 @@ def load_settings() -> Settings:
         ).rstrip("/"),
         target_namespace=os.environ.get("TARGET_NAMESPACE", "demo"),
         approvers=frozenset(u for u in os.environ.get("SLACK_APPROVERS", "").replace(",", " ").split() if u),
+        db_path=os.environ.get("DB_PATH", "/data/incidents.db"),
     )

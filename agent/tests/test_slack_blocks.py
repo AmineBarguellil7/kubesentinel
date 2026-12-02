@@ -3,7 +3,7 @@ import json
 from app.alertmanager import AlertGroup
 from app.incident import IncidentStore
 from app.slack_blocks import (APPROVE_ACTION, REJECT_ACTION, SECTION_LIMIT, build_incident_message,
-                              build_resolved_reply)
+                              build_resolved_reply, build_superseded_message)
 
 from .conftest import make_group
 
@@ -22,8 +22,7 @@ def incident(**kw):
         ("DemoPodCrashLooping", "payments", "warning", "1", "2026-11-28T10:00:00Z"),
         ("KubePodCrashLooping", "payments", "warning", "2", "2026-11-28T10:00:10Z"),
     ]))
-    inc, _ = IncidentStore().get_or_create(g)
-    inc.update_alerts(g)
+    inc = IncidentStore().create(g)
     inc.diagnosis = DIAGNOSIS
     for k, v in kw.items():
         setattr(inc, k, v)
@@ -85,13 +84,36 @@ def test_fallback_raw_evidence_within_limits():
     assert all(len(b["text"]["text"]) <= SECTION_LIMIT for b in blocks if b["type"] == "section" and "text" in b)
 
 
-def test_resolved_header_and_reply_with_durations():
+def test_only_active_incidents_have_buttons():
+    pr = {"number": 7, "url": "https://x/7", "branch": "fix/x", "head_sha": "h"}
+    for state, shown in (("open", True), ("quiet", True), ("resolved", False), ("closed", False), ("superseded", False)):
+        inc = incident(status="awaiting_approval", pr=pr, diff=DIFF, state=state, superseded_by="new12345")
+        _, blocks = build_incident_message(inc)
+        assert bool(actions(blocks)) is shown, state
+    assert "superseded by new12345" in blocks[0]["text"]["text"]
+    _, blocks = build_superseded_message("678884f", "handled by 4e59db5 <!channel>")
+    assert actions(blocks) == [] and "678884f" in dump(blocks) and "<!channel>" not in dump(blocks)
+
+
+def test_headline_says_resolved_only_when_resolved():
+    def head(**kw):
+        return build_incident_message(incident(**kw))[1][0]["text"]["text"]
+
+    t = incident().started_at
+    assert "alerts cleared without a fix" in head(state="quiet", cleared_at=t)
+    assert "verifying" in head(status="merged", cleared_at=t, decision={"user": "U1"})
+    assert head(state="resolved").endswith("resolved")
+
+
+def test_resolved_reply_has_every_duration():
     from datetime import timedelta
 
     inc = incident()
-    inc.merged_at = inc.started_at + timedelta(minutes=4)
-    inc.resolved_at = inc.started_at + timedelta(minutes=12, seconds=5)
-    _, blocks = build_incident_message(inc)
-    assert "resolved" in blocks[0]["text"]["text"]
+    for field, minutes in (("merged_at", 4), ("synced_at", 6), ("healthy_at", 7), ("cleared_at", 9),
+                           ("stable_at", 10), ("resolved_at", 10)):
+        setattr(inc, field, inc.started_at + timedelta(minutes=minutes))
     text, _ = build_resolved_reply(inc)
-    assert "12m 5s" in text and "8m 5s" in text
+    assert "deployed: 2m 0s" in text and "healthy: 3m 0s" in text and "alerts cleared: 5m 0s" in text
+    assert "resolved: 6m 0s" in text and "(time to recovery): 7m 0s" in text
+    inc.cleared_at = inc.started_at
+    assert "already cleared before the merge" in build_resolved_reply(inc)[0]

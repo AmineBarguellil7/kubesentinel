@@ -66,17 +66,22 @@ def _pod_app(pod) -> str:
 
 def _summarize_pod(pod) -> dict:
     statuses = pod.status.container_statuses or []
+    specs = {c.name: c.image for c in pod.spec.containers}
     containers = []
     for cs in statuses:
-        entry: dict[str, Any] = {"name": cs.name, "ready": cs.ready, "restarts": cs.restart_count}
+        entry: dict[str, Any] = {"name": cs.name, "ready": cs.ready, "restarts": cs.restart_count,
+                                 "image": specs.get(cs.name, "")}
         if cs.state and cs.state.waiting:
             entry["waiting"] = cs.state.waiting.reason
+        if cs.state and cs.state.terminated:
+            entry["terminated"] = cs.state.terminated.reason
         last = cs.last_state.terminated if cs.last_state else None
         if last:
             entry["last_termination"] = {
                 "reason": last.reason,
                 "exit_code": last.exit_code,
                 "finished_at": _ts(last.finished_at),
+                "finished_epoch": last.finished_at.timestamp() if last.finished_at else 0,
             }
         containers.append(entry)
     return {
@@ -307,6 +312,8 @@ def format_evidence(ev: dict) -> str:
         parts = []
         for c in p["containers"]:
             s = f"{c['name']} ready={c['ready']} restarts={c['restarts']}"
+            if c.get("image"):
+                s += f" image={c['image']}"
             if c.get("waiting"):
                 s += f" waiting={c['waiting']}"
             if lt := c.get("last_termination"):
@@ -405,3 +412,52 @@ def format_chain_health(health: list[dict]) -> str:
         f"- {h['service']}: {h['status'].upper()}" + (f" ({'; '.join(h['reasons'])})" if h["reasons"] else "")
         for h in health
     )
+
+
+# --------------------------------------------------------------------------------------------
+# Service and cause of an incident (deterministic: decides whether alerts join an old incident)
+# --------------------------------------------------------------------------------------------
+RECENT_TERMINATION_S = 30 * 60
+IMAGE_WAITING = {"ImagePullBackOff", "ErrImagePull", "InvalidImageName"}
+CONFIG_WAITING = {"CreateContainerConfigError", "CreateContainerError", "RunContainerError"}
+
+
+def _crash_reasons(ev: dict, svc: str, now: float) -> set[str]:
+    """Why the service's containers stopped in the last 30 minutes (OOMKilled, Error)."""
+    reasons = set()
+    for p in ev.get("pods", []):
+        for c in p["containers"] if p["app"] == svc else []:
+            lt = c.get("last_termination") or {}
+            recent = now - lt.get("finished_epoch", 0) <= RECENT_TERMINATION_S
+            if recent or c.get("waiting") == "CrashLoopBackOff":
+                reasons.add(lt.get("reason"))
+            reasons.add(c.get("terminated"))
+    return reasons & {"OOMKilled", "Error"}
+
+
+def classify(ev: dict, alert_services: list[str], now: float | None = None) -> tuple[str, str]:
+    """(service, cause). Between two crashes a pod can look healthy for a while, so recent
+    terminations count too."""
+    now = datetime.now(timezone.utc).timestamp() if now is None else now
+    health = chain_health(ev)
+    svc = first_broken(health)
+    if svc is None:
+        svc = next((s for s in CALL_CHAIN if _crash_reasons(ev, s, now)), None)
+    if svc is None:  # nothing broken: the deepest service named by the alerts
+        named = [s for s in CALL_CHAIN if s in alert_services]
+        return (named[-1], "errors") if named else ("unknown", "unknown")
+
+    dep = next((d for d in ev.get("deployments", []) if d["name"] == svc), None)
+    waiting = {c.get("waiting") for p in ev.get("pods", []) if p["app"] == svc for c in p["containers"]}
+    crashes = _crash_reasons(ev, svc, now)
+    if dep and not dep["replicas_desired"]:
+        return svc, "scaled_to_zero"
+    if waiting & IMAGE_WAITING:
+        return svc, "image_pull"
+    if waiting & CONFIG_WAITING:
+        return svc, "config_error"
+    if "OOMKilled" in crashes:
+        return svc, "oom"
+    if crashes or "CrashLoopBackOff" in waiting:
+        return svc, "crash"
+    return svc, "not_ready"

@@ -7,13 +7,21 @@ from .conftest import make_group
 
 
 class FakeGitHub:
-    def __init__(self, files: dict[str, str], open_prs=None):
+    repo = "o/r"
+
+    def __init__(self, files: dict[str, str], open_prs=None, head_text="", pr_paths=("apps/demo/payments.yaml",)):
+        self.head_text, self.pr_paths = head_text, list(pr_paths)
         self.files, self.prs, self.writes = files, open_prs or [], []
 
     def base_sha(self):
         return "base123"
 
+    def pr_files(self, number):
+        return self.pr_paths
+
     def get_file(self, path, ref):
+        if ref == "prhead":
+            return self.head_text, "blob"
         return (self.files[path], "blob-" + path) if path in self.files else None
 
     def open_prs(self):
@@ -48,8 +56,7 @@ OOM_FIX = FixProposal(action="fix", reason="payments is OOMKilled at 20Mi", file
 
 def incident():
     g = AlertGroup.model_validate(make_group())
-    inc, _ = IncidentStore().get_or_create(g)
-    inc.update_alerts(g)
+    inc = IncidentStore().create(g)
     inc.diagnosis = {"suspected_service": "payments", "root_cause": "OOM, ask @someone", "evidence": ["e"],
                      "suggested_fix": "raise", "confidence": "high"}
     return inc
@@ -75,13 +82,48 @@ def test_accepted_fix_opens_one_pr_on_a_fix_branch(payments_yaml):
     assert len([w for w in gh.writes if w[0] == "pr"]) == 1
 
 
-def test_existing_open_pr_for_the_same_change_is_reused(payments_yaml):
+def existing_pr(ref="fix/old-abc", repo="o/r"):
     target = "apps/demo/payments.yaml:Deployment/payments:payments:resources.limits.memory"
-    existing = {"number": 41, "html_url": "https://x/41", "head": {"ref": "fix/old-abc", "sha": "s"},
-                "body": f"...\n<!-- kubesentinel incident=abc1234 target={target} -->\n"}
-    gh, inc = FakeGitHub(oom_files(payments_yaml), [existing]), incident()
+    return {"number": 41, "html_url": "https://x/41", "head": {"ref": ref, "sha": "prhead", "repo": {"full_name": repo}},
+            "body": f"...\n<!-- kubesentinel incident=abc1234 target={target} -->\n"}
+
+
+def test_existing_open_pr_for_the_same_change_is_reused(payments_yaml):
+    gh, inc = FakeGitHub(oom_files(payments_yaml), [existing_pr()], head_text=payments_yaml), incident()
     propose_fix(inc, gh, lambda: FakeLLM(OOM_FIX))
     assert gh.writes == [] and inc.pr["number"] == 41 and inc.status == "awaiting_approval"
+
+
+def test_open_pr_with_other_content_is_never_offered_for_approval(payments_yaml):
+    tampered = payments_yaml.replace("kubesentinel-demo-payments:dev", "evil:latest")
+    for gh in (
+        FakeGitHub(oom_files(payments_yaml), [existing_pr()], head_text=tampered),
+        FakeGitHub(oom_files(payments_yaml), [existing_pr()], head_text=payments_yaml,
+                   pr_paths=("apps/demo/payments.yaml", "apps/agent/rbac.yaml")),
+        FakeGitHub(oom_files(payments_yaml), [existing_pr(repo="someone/fork")], head_text=payments_yaml),
+        FakeGitHub(oom_files(payments_yaml), [existing_pr(ref="feature/x")], head_text=payments_yaml),
+    ):
+        inc = incident()
+        propose_fix(inc, gh, lambda: FakeLLM(OOM_FIX))
+        assert gh.writes == [] and inc.pr is None and inc.status == "open"
+        assert "different content" in inc.fix_note
+
+
+def test_closed_pr_is_never_merged():
+    import httpx
+    import pytest
+
+    from app.github import GitHub, GitHubError
+
+    calls = []
+
+    def handler(req):
+        calls.append(req.method)
+        return httpx.Response(200, json={"state": "closed", "head": {"ref": "fix/x"}})
+
+    with pytest.raises(GitHubError, match="nothing was merged"):
+        GitHub("t", "o/r", transport=httpx.MockTransport(handler)).merge_pr(1, "sha", "t")
+    assert calls == ["GET"]
 
 
 def test_reviewer_rejection_opens_no_pr(payments_yaml):

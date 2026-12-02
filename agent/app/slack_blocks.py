@@ -87,6 +87,10 @@ def _decision_line(inc: Incident) -> str | None:
         return f":hourglass_flowing_sand: Approved by {who}, merging…"
     if inc.status == "rejecting":
         return f":hourglass_flowing_sand: Rejected by {who}, closing the PR…"
+    if inc.status == "merged" and not d.get("user"):
+        return f":white_check_mark: *Merged in GitHub as `{d.get('merge_sha', '')[:7]}`*"
+    if inc.status == "rejected" and not d.get("user"):
+        return ":x: *PR closed in GitHub without merging.*"
     if inc.status == "merged":
         return f":white_check_mark: *Approved by {who}, merged `{d.get('merge_sha', '')[:7]}`*"
     if inc.status == "rejected":
@@ -96,14 +100,26 @@ def _decision_line(inc: Incident) -> str | None:
     return None
 
 
+def _headline(inc: Incident) -> str:
+    n = len(inc.firing)
+    where = f"Incident {inc.id} · {inc.namespace}"
+    if inc.state == "resolved":
+        return f"✅ {where} · resolved"
+    if inc.state == "superseded":
+        return f"⏩ {where} · superseded by {inc.superseded_by}"
+    if inc.state == "closed":
+        return f"⚪ {where} · closed without a fix"
+    if inc.state == "quiet":
+        return f"⚠️ {where} · alerts cleared without a fix"
+    if inc.cleared_at and inc.status == "merged":
+        return f"🛠️ {where} · fix merged, alerts cleared, verifying"
+    return f"🚨 {where} · {n} alert{'s' if n != 1 else ''} firing"
+
+
 def build_incident_message(inc: Incident, model: str = "") -> tuple[str, list[dict]]:
     """The single message of an incident, re-rendered on every change."""
     firing, resolved = inc.firing, inc.resolved_alerts
-    if inc.resolved_at:
-        head = f"✅ Incident {inc.id} resolved · {inc.namespace}"
-    else:
-        head = f"🚨 Incident {inc.id} · {inc.namespace} · {len(firing)} alert{'s' if len(firing) != 1 else ''} firing"
-    blocks: list[dict] = [_header(head)]
+    blocks: list[dict] = [_header(_headline(inc))]
     lines = [_alert_line(a) for a in firing] + [_alert_line(a, resolved=True) for a in resolved]
     blocks.append(_section("*Alerts*\n" + ("\n".join(lines) or "_none_")))
 
@@ -134,7 +150,7 @@ def build_incident_message(inc: Incident, model: str = "") -> tuple[str, list[di
         note = f"\n_{escape(inc.fix_note)}_" if inc.fix_note else ""
         blocks.append(_section(f"*Fix PR* <{inc.pr['url']}|#{inc.pr['number']}> · {reason}{note}"))
         blocks.append(_section(_code(inc.diff, DIFF_LIMIT)))
-        if inc.status == "awaiting_approval":
+        if inc.status == "awaiting_approval" and inc.active:
             blocks.append(_buttons(inc))
     elif inc.fix_note:
         blocks.append(_section(f"*Fix*: {escape(inc.fix_note)}"))
@@ -148,27 +164,44 @@ def build_incident_message(inc: Incident, model: str = "") -> tuple[str, list[di
     return f"Incident {inc.id}: {len(firing)} alert(s) firing. {root}", blocks
 
 
-def build_resolved_reply(inc: Incident) -> tuple[str, list[dict]]:
-    parts = [f"✅ *Resolved*: all alerts of incident {inc.id} cleared."]
-    if inc.resolved_at:
-        parts.append(f"Incident duration (first alert → resolved): *{fmt_duration((inc.resolved_at - inc.started_at).total_seconds())}*.")
-        if inc.merged_at:
-            parts.append(f"Merge → resolved in Alertmanager: {fmt_duration((inc.resolved_at - inc.merged_at).total_seconds())}.")
-    text = " ".join(parts)
-    return text.replace("*", ""), [_section(text)]
+def _since(a, b) -> str:
+    return fmt_duration((a - b).total_seconds())
 
 
-def build_recovered_reply(inc: Incident, target: str, value: str, replicas: str) -> tuple[str, list[dict]]:
-    assert inc.merged_at and inc.healthy_at
-    lines = [
-        f":large_green_circle: *Recovered*: `{escape(target)}` is running with `{escape(value)}`, {escape(replicas)} replicas ready.",
-        f"• Merge → deployed by Argo CD: {fmt_duration((inc.synced_at - inc.merged_at).total_seconds())}" if inc.synced_at else "",
-        f"• Merge → healthy: *{fmt_duration((inc.healthy_at - inc.merged_at).total_seconds())}*",
-        f"• First alert → healthy (time to recovery): *{fmt_duration((inc.healthy_at - inc.started_at).total_seconds())}*",
-        "_The alerts clear in Alertmanager a little later (alert windows and group_interval)._",
-    ]
+def _reply(lines: list[str]) -> tuple[str, list[dict]]:
     text = "\n".join(l for l in lines if l)
     return text.replace("*", ""), [_section(text)]
+
+
+def build_healthy_reply(inc: Incident, value: str, replicas: str) -> tuple[str, list[dict]]:
+    p = inc.proposal or {}
+    return _reply([
+        f":large_green_circle: *Rollout healthy*: `{escape(p.get('name', ''))}` runs with "
+        f"`{escape(p.get('field', ''))}={escape(value)}`, {escape(replicas)} ready.",
+        f"• Merge → deployed: {_since(inc.synced_at, inc.merged_at)}",
+        f"• Merge → healthy: *{_since(inc.healthy_at, inc.merged_at)}*",
+        "_Not resolved yet: waiting for 3 minutes without restarts and for the alerts to clear._",
+    ])
+
+
+def build_resolved_reply(inc: Incident) -> tuple[str, list[dict]]:
+    cleared = (f"• Merge → alerts cleared: {_since(inc.cleared_at, inc.merged_at)}"
+               if inc.cleared_at >= inc.merged_at else "• The alerts had already cleared before the merge")
+    return _reply([
+        "✅ *Resolved*: the fix is deployed, the rollout is healthy with no restarts for 3 minutes, "
+        f"and all alerts of incident {inc.id} cleared.",
+        f"• Merge → deployed: {_since(inc.synced_at, inc.merged_at)}",
+        f"• Merge → healthy: {_since(inc.healthy_at, inc.merged_at)}",
+        f"• Merge → stable: {_since(inc.stable_at, inc.merged_at)}",
+        cleared,
+        f"• Merge → resolved: *{_since(inc.resolved_at, inc.merged_at)}*",
+        f"• First alert → healthy (time to recovery): *{_since(inc.healthy_at, inc.started_at)}*",
+    ])
+
+
+def build_superseded_message(inc_id: str, note: str) -> tuple[str, list[dict]]:
+    text = f"⏩ Incident {inc_id} · superseded"
+    return text, [_header(text), _section(escape(note))]
 
 
 def build_simple_reply(md: str) -> tuple[str, list[dict]]:

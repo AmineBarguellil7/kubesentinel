@@ -121,3 +121,53 @@ def test_chain_health_all_ok():
     ev["pods"].append(_pod("payments-1", "payments"))
     ev["prometheus"]["up"]["payments"] = 1.0
     assert first_broken(chain_health(ev)) is None
+
+
+# --- classify ---------------------------------------------------------------------------------
+NOW = 1_000_000.0
+
+
+def classify_evidence(replicas=1, ready=1, **container):
+    c = {"name": "payments", "ready": True, "restarts": 0, **container}
+    return {
+        "deployments": [{"name": "payments", "replicas_desired": replicas, "replicas_ready": ready}],
+        "pods": [{"name": "payments-1", "app": "payments", "phase": "Running", "containers": [c]}] if replicas else [],
+    }
+
+
+def oom(ago_s):
+    return {"reason": "OOMKilled", "exit_code": 137, "finished_at": "", "finished_epoch": NOW - ago_s}
+
+
+def test_classify_names_the_service_and_cause():
+    from app.evidence import classify
+
+    def run(ev):
+        return classify(ev, ["payments"], NOW)
+
+    assert run(classify_evidence(ready=0, replicas=0)) == ("payments", "scaled_to_zero")
+    assert run(classify_evidence(ready=1, waiting="ErrImagePull")) == ("payments", "image_pull")
+    assert run(classify_evidence(ready=1, waiting="ImagePullBackOff")) == ("payments", "image_pull")
+    assert run(classify_evidence(ready=0, waiting="CrashLoopBackOff")) == ("payments", "crash")
+    assert run(classify_evidence(ready=0)) == ("payments", "not_ready")
+    assert run(classify_evidence()) == ("payments", "errors")
+    assert classify({}, []) == ("unknown", "unknown")
+
+
+def test_classify_is_the_same_in_every_phase_of_an_oom_crash_loop():
+    from app.evidence import classify
+
+    for ev in (
+        classify_evidence(ready=0, waiting="CrashLoopBackOff", last_termination=oom(5000)),  # long backoff
+        classify_evidence(ready=0, terminated="OOMKilled"),  # just killed
+        classify_evidence(ready=1, last_termination=oom(600)),  # running, looks healthy
+    ):
+        assert classify(ev, ["payments"], NOW) == ("payments", "oom")
+    # An old OOM of a pod that has been fine since is not the cause any more.
+    assert classify(classify_evidence(last_termination=oom(5000)), ["payments"], NOW) == ("payments", "errors")
+
+
+def test_pod_image_is_in_the_evidence_text():
+    ev = sample_evidence()
+    ev["pods"][0]["containers"][0]["image"] = "kubesentinel-demo-orders:dev"
+    assert "restarts=3 image=kubesentinel-demo-orders:dev" in format_evidence(ev)

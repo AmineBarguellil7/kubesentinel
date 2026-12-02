@@ -33,6 +33,13 @@ class SlackNotifier:
         self._client.chat_update(channel=inc.slack_channel, ts=inc.slack_ts, text=text, blocks=blocks)
         log.info("slack: updated incident=%s status=%s", inc.id, inc.status)
 
+    def post_notice(self, text: str, blocks: list[dict]) -> None:
+        self._client.chat_postMessage(channel=self._channel, text=text, blocks=blocks, unfurl_links=False)
+        log.info("slack: notice: %s", text[:80])
+
+    def replace_message(self, ts: str, text: str, blocks: list[dict]) -> None:
+        self._client.chat_update(channel=self._channel, ts=ts, text=text, blocks=blocks)
+
     def reply(self, inc: Incident, text: str, blocks: list[dict]) -> None:
         self._client.chat_postMessage(
             channel=inc.slack_channel or self._channel, thread_ts=inc.slack_ts, text=text, blocks=blocks, unfurl_links=False

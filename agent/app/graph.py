@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, TypedDict
+from typing import Any, Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -25,13 +25,14 @@ class State(TypedDict, total=False):
     evidence: dict[str, Any]
 
 
-def build_graph(settings: Settings, notifier: SlackNotifier, gh: GitHub | None):
+def build_graph(settings: Settings, notifier: SlackNotifier, gh: GitHub | None,
+                save: Callable[[Incident], None] = lambda _inc: None):
     def llm(schema):
         return lambda: make_structured_llm(schema, api_key=settings.groq_api_key, model=settings.groq_model)
 
     def gather_evidence(state: State) -> State:
         inc = state["incident"]
-        ev = collect_evidence(settings.target_namespace, inc.affected_services(), settings.prometheus_url)
+        ev = state.get("evidence") or collect_evidence(settings.target_namespace, inc.affected_services(), settings.prometheus_url)
         inc.evidence_text = format_evidence(ev)
         log.info("evidence: incident=%s services=%s chars=%d errors=%d",
                  inc.id, ev["focus_services"], len(inc.evidence_text), len(ev["errors"]))
@@ -56,10 +57,12 @@ def build_graph(settings: Settings, notifier: SlackNotifier, gh: GitHub | None):
             inc.fix_note = "No fix proposed: GITHUB_TOKEN is not set."
         else:
             propose_fix(inc, gh, llm(FixProposal))
+        save(inc)  # the PR exists now: remember it before anything else can fail
         return {}
 
     def notify(state: State) -> State:
         notifier.post_incident(state["incident"])
+        save(state["incident"])
         return {}
 
     g = StateGraph(State)

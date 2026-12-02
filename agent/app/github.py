@@ -76,6 +76,9 @@ class GitHub:
     def get_pr(self, number: int) -> dict:
         return self._req("GET", f"/pulls/{number}").json()
 
+    def pr_files(self, number: int) -> list[str]:
+        return [f["filename"] for f in self._req("GET", f"/pulls/{number}/files").json()]
+
     # --- write (fix branches only) ----------------------------------------------------------
     def create_branch(self, branch: str, sha: str) -> None:
         _check_fix_branch(branch, self.base)
@@ -100,6 +103,8 @@ class GitHub:
     def merge_pr(self, number: int, head_sha: str, title: str) -> str:
         """Squash-merge; fails if the branch moved since the PR was shown in Slack."""
         pr = self.get_pr(number)
+        if pr["state"] != "open":
+            raise GitHubError(f"PR #{number} is not open any more; nothing was merged")
         _check_fix_branch(pr["head"]["ref"], self.base)
         resp = self._req(
             "PUT",
