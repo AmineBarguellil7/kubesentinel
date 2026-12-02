@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from pydantic import ValidationError
 
+from . import demolog
 from .alertmanager import AlertGroup
 from .config import load_settings
 from .evidence import classify, collect_evidence
@@ -51,12 +53,13 @@ _group_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _pipeline_lock = asyncio.Lock()
 
 
-async def run_pipeline(inc: Incident, evidence: dict | None = None) -> None:
+async def run_pipeline(inc: Incident, evidence: dict | None = None, evidence_s: float = 0.0) -> None:
     try:
         async with _pipeline_lock:
-            await asyncio.to_thread(graph.invoke, {"incident": inc, "evidence": evidence or {}})
+            await asyncio.to_thread(graph.invoke, {"incident": inc, "evidence": evidence or {}, "evidence_s": evidence_s})
     except Exception:  # e.g. Slack is down: the lifecycle loop posts the message later
         log.exception("pipeline failed incident=%s", inc.id)
+        demolog.step("error", f"incident {inc.id}: pipeline failed, the agent retries the Slack message later")
         inc.dirty = True
         store.save(inc)
     await lifecycle.supersede_others(inc)
@@ -113,8 +116,10 @@ async def process(group: AlertGroup) -> None:
                 return
             # Is it a problem we already know, or a new one? Decided from cluster state.
             named = group.affected_services()
+            t0 = time.monotonic()
             evidence = await asyncio.to_thread(
                 collect_evidence, settings.target_namespace, named, settings.prometheus_url)
+            evidence_s = time.monotonic() - t0
             service, cause = classify(evidence, named)
             inc = store.to_rejoin(group.group_key, service, cause)
             if inc is not None:
@@ -123,7 +128,9 @@ async def process(group: AlertGroup) -> None:
                 return
             inc = store.create(group, service, cause)
             log.info("new incident=%s service=%s cause=%s alerts=%d", inc.id, service, cause, len(inc.firing))
-            await run_pipeline(inc, evidence)
+            names = ", ".join(sorted({a.labels.get("alertname", "?") for a in inc.firing}))
+            demolog.step("alert", f"{names} on {service} (incident {inc.id}, cause {cause})")
+            await run_pipeline(inc, evidence, evidence_s=evidence_s)
     except Exception:
         log.exception("processing failed alert=%s status=%s", group.alertname, group.status)
 

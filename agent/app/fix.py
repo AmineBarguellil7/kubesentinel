@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any, Callable
 
+from . import demolog
 from .evidence import UNTRUSTED_CLOSE, UNTRUSTED_OPEN, wrap_untrusted
 from .github import FIX_PREFIX, GitHub
 from .incident import Incident
@@ -115,10 +117,14 @@ def _propose_fix(inc: Incident, gh: GitHub, llm_factory: Callable[[], Any]) -> N
 
     from langchain_core.messages import HumanMessage, SystemMessage
 
+    t0 = time.monotonic()
     raw = llm_factory().invoke([SystemMessage(PROPOSE_PROMPT), HumanMessage(build_propose_message(inc, path, current[0]))])
     p = raw if isinstance(raw, FixProposal) else FixProposal.model_validate(raw)
     inc.proposal = p.model_dump()
     log.info("fix proposal incident=%s: %s", inc.id, p.model_dump_json())
+    took = demolog.secs(time.monotonic() - t0)
+    if p.action == "fix":
+        demolog.step("propose_fix", f"{p.file}: {p.field} {p.old_value} → {p.new_value}  ({took})")
     if p.action == "no_fix":
         inc.fix_note = f"No automatic fix: {p.reason}"
         return
@@ -134,7 +140,11 @@ def _propose_fix(inc: Incident, gh: GitHub, llm_factory: Callable[[], Any]) -> N
     if not r.accepted:
         inc.fix_note = "Proposed change rejected by the reviewer: " + "; ".join(r.reasons)
         log.info("fix rejected by reviewer incident=%s: %s", inc.id, r.reasons)
+        demolog.step("review", "❌ rejected: " + demolog.short("; ".join(r.reasons)))
         return
+    added = sum(1 for x in r.diff.splitlines() if x.startswith("+") and not x.startswith("+++"))
+    removed = sum(1 for x in r.diff.splitlines() if x.startswith("-") and not x.startswith("---"))
+    demolog.step("review", f"accepted: allowed field, old value matches main, diff +{added}/-{removed}")
 
     target = f"{p.file}:{p.kind}/{p.name}:{p.container}:{p.field}"
     for pr in gh.open_prs():  # never two open KubeSentinel PRs for the same change
@@ -150,6 +160,7 @@ def _propose_fix(inc: Incident, gh: GitHub, llm_factory: Callable[[], Any]) -> N
             inc.diff = r.diff
             inc.status = "awaiting_approval"
             inc.fix_note = f"Reusing open PR #{pr['number']} (same change, incident {m.group(1)})."
+            demolog.step("pr", f"reusing open PR #{pr['number']} on {gh.repo} (same change)")
         else:
             inc.fix_note = (f"No new PR: open PR #{pr['number']} targets the same field with different content. "
                             "Handle it in GitHub.")
@@ -164,3 +175,4 @@ def _propose_fix(inc: Incident, gh: GitHub, llm_factory: Callable[[], Any]) -> N
     inc.diff = r.diff
     inc.status = "awaiting_approval"
     log.info("opened PR #%s incident=%s branch=%s", inc.pr["number"], inc.id, branch)
+    demolog.step("pr", f"opened PR #{inc.pr['number']} on {gh.repo} (branch {branch})")

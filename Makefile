@@ -13,10 +13,10 @@ AGENT_IMAGE := kubesentinel-agent:$(TAG)
 SECRETS_DIR ?= $(HOME)/.secrets
 
 .DEFAULT_GOAL := help
-.PHONY: help cluster-up images status gitops-status agent-secrets agent-logs load load-stop cluster-down
+.PHONY: help cluster-up images status gitops-status agent-secrets agent-logs agent-demo-logs load load-stop cluster-down
 
 help: ## List the available targets
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
 
 cluster-up: ## Create the kind cluster and install Argo CD with Terraform
 	terraform -chdir=$(TF_DIR) init -input=false
@@ -61,6 +61,10 @@ agent-secrets: ## Create/update Secret kubesentinel-agent from ~/.secrets (never
 
 agent-logs: ## Follow the agent's logs
 	$(KUBECTL) -n $(AGENT_NS) logs -f deploy/agent --tail=100
+
+# Only the human-readable step lines (DEMO_LOG=true in the agent Deployment), without the marker.
+agent-demo-logs: ## Follow only the agent's demo step lines (one line per step)
+	@$(KUBECTL) -n $(AGENT_NS) logs -f deploy/agent --tail=200 | grep --line-buffered ' DEMO ' | sed -u 's/ DEMO / /'
 
 load: ## Send 2 checkouts/s to api from inside the cluster for DURATION (default 5m)
 	$(KUBECTL) -n $(NAMESPACE) delete job checkout-load --ignore-not-found --wait

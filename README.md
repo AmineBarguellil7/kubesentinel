@@ -114,6 +114,7 @@ make images          # build the demo and agent images and load them into kind
 make agent-secrets   # create the agent's Secret from ~/.secrets and restart the agent
 make gitops-status   # Argo CD applications: expect Synced / Healthy
 make agent-logs      # follow the agent
+make agent-demo-logs # only the one-line-per-step demo stream (DEMO_LOG=true in the Deployment)
 ```
 
 Break something by committing to the GitOps repo (for example a non-existent image tag in `apps/demo/payments.yaml`), and run `make load` to send traffic. `make help` lists every target; `make cluster-down` deletes the cluster.

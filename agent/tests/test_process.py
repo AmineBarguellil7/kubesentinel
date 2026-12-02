@@ -19,7 +19,7 @@ def agent(monkeypatch):
     problem = {"is": ("payments", "oom")}
     runs = []
 
-    async def run_pipeline(inc, evidence=None):
+    async def run_pipeline(inc, evidence=None, evidence_s=0.0):
         runs.append(inc.id)
         inc.slack_ts, inc.status, inc.pr = "1.1", "awaiting_approval", {"number": 7}
         await main.lifecycle.supersede_others(inc)

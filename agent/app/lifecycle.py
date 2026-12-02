@@ -16,10 +16,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable
 
-from . import yamledit
+from . import demolog, yamledit
 from .fix import MARKER_RE
 from .github import FIX_PREFIX, GitHub, GitHubError
-from .incident import REJOIN_WINDOW, Incident, IncidentStore, parse_ts, utcnow
+from .incident import REJOIN_WINDOW, Incident, IncidentStore, fmt_duration, parse_ts, utcnow
 from .notifier import SlackNotifier
 from .slack_blocks import build_healthy_reply, build_resolved_reply, build_simple_reply, escape
 
@@ -81,6 +81,10 @@ def read_health(inc: Incident) -> Health:
     return assess(dep, [to_dict(x) for x in pods], p.get("container") or None, p["field"])
 
 
+def _after(start: datetime | None, end: datetime | None) -> str:
+    return fmt_duration((end - start).total_seconds()) if start and end else "n/a"
+
+
 class Lifecycle:
     def __init__(self, store: IncidentStore, notifier: SlackNotifier, gh: GitHub | None,
                  read: Callable[[Incident], Health] = read_health, now: Callable[[], datetime] = utcnow):
@@ -109,6 +113,7 @@ class Lifecycle:
         inc.cleared_at = self.now()
         if inc.status in ("merged", *IN_PROGRESS):
             log.info("incident=%s alerts cleared, fix %s: not resolved until verified", inc.id, inc.status)
+            demolog.step("alerts", f"incident {inc.id}: alerts cleared (fix {inc.status}, still verifying the rollout)")
             await self.publish(inc)
         else:
             await self._quiet(inc)
@@ -116,6 +121,7 @@ class Lifecycle:
     async def _quiet(self, inc: Incident) -> None:
         inc.state = "quiet"
         log.info("incident=%s alerts cleared without a fix", inc.id)
+        demolog.step("quiet", f"incident {inc.id}: alerts cleared without a fix; pod may still be unhealthy")
         await self.publish(inc, build_simple_reply(CLEARED_WITHOUT_FIX))
 
     async def refired(self, inc: Incident, cause: str) -> None:
@@ -124,6 +130,7 @@ class Lifecycle:
         if inc.status == "merged":
             text += " A fix was already merged, so it may not be enough: a human should look."
         log.info("incident=%s alerts firing again (refires=%d)", inc.id, inc.refires)
+        demolog.step("refire", f"incident {inc.id}: alerts firing again, same problem ({inc.service}, {inc.cause})")
         await self.publish(inc, build_simple_reply(text))
 
     async def supersede_others(self, new: Incident) -> None:
@@ -135,6 +142,7 @@ class Lifecycle:
                 continue
             old.state, old.superseded_by = "superseded", new.id
             log.info("incident=%s superseded by %s", old.id, new.id)
+            demolog.step("superseded", f"incident {old.id} superseded by {new.id}")
             await self.publish(old, build_simple_reply(f":fast_forward: Superseded by incident `{new.id}`."))
 
     # --- periodic ---------------------------------------------------------------------------
@@ -154,6 +162,7 @@ class Lifecycle:
                     pr = (f" PR #{inc.pr['number']} was not merged; if it is still open, handle it in GitHub."
                           if inc.pr and inc.status != "rejected" else "")
                     log.info("incident=%s closed without a fix", inc.id)
+                    demolog.step("closed", f"incident {inc.id} closed: alerts clear for 30 minutes, without a fix")
                     await self.publish(inc, build_simple_reply(
                         f":white_circle: Closed: the alerts stayed clear for 30 minutes, without a fix.{pr}"))
             except Exception:
@@ -168,12 +177,16 @@ class Lifecycle:
         if inc.synced_at is None and h.value == str((inc.proposal or {}).get("new_value")):
             inc.synced_at = now
             log.info("verify incident=%s: live value is %s (deployed)", inc.id, h.value)
+            demolog.step("sync", f"Argo CD deployed it: {(inc.proposal or {}).get('name')} {(inc.proposal or {}).get('field')}"
+                         f" = {h.value}  ({_after(inc.merged_at, now)} after merge)")
         if inc.synced_at is None or not h.healthy:
             inc.healthy_at = inc.stable_at = None
         else:
             if inc.healthy_at is None:
                 inc.healthy_at = now
                 log.info("verify incident=%s: rollout healthy, %s ready", inc.id, h.replicas)
+                demolog.step("rollout", f"{(inc.proposal or {}).get('name')} rollout healthy, {h.replicas} pods Ready "
+                             f"({h.value})  ({_after(inc.merged_at, now)} after merge)")
                 if not inc.healthy_notified:
                     inc.healthy_notified = True
                     await self.publish(inc, build_healthy_reply(inc, h.value, h.replicas))
@@ -185,10 +198,15 @@ class Lifecycle:
             elif inc.stable_at is None:
                 inc.stable_at = now
                 log.info("verify incident=%s: no restarts for %s", inc.id, STABLE_FOR)
+                demolog.step("stable", f"no restarts for {fmt_duration(STABLE_FOR.total_seconds())}"
+                             + ("" if inc.cleared_at else ", waiting for the alerts to clear"))
         # Alerts may have come back (or cleared) during the awaits above: check them last.
         if inc.active and inc.stable_at and inc.cleared_at:
             inc.state, inc.resolved_at = "resolved", now
             log.info("incident=%s resolved", inc.id)
+            demolog.step("resolved", f"incident {inc.id} resolved, time to recovery "
+                         f"{_after(inc.started_at, inc.healthy_at)} (first alert → healthy), "
+                         f"merge → resolved {_after(inc.merged_at, now)}")
             await self.publish(inc, build_resolved_reply(inc))
             return
         if inc.active and not inc.warned and inc.merged_at and now - inc.merged_at > WARN_AFTER:
@@ -223,6 +241,8 @@ class Lifecycle:
                 inc.status, inc.state = "merged", "open"
                 inc.merged_at = parse_ts(pr.get("merged_at") or "") or self.now()
                 inc.decision = {**(inc.decision if approved else {}), "merge_sha": pr.get("merge_commit_sha") or ""}
+                demolog.step("merge", f"PR #{inc.pr['number']} found merged on GitHub "
+                             f"(sha {(pr.get('merge_commit_sha') or '')[:7]}), verifying the rollout")
             elif pr["state"] == "closed":
                 inc.status = "rejected"
                 inc.decision = inc.decision if status == "rejecting" else {}
