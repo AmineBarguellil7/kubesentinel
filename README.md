@@ -14,14 +14,17 @@ This video shows one real incident: a bad memory setting crashes the `payments` 
 
 ## How it works, step by step
 
-1. **A bad change is pushed.** Someone sets the `payments` memory to `20Mi` in the [GitOps repo](https://github.com/AmineBarguellil7/kubesentinel-gitops).
-2. **Argo CD deploys it.** The pod needs more memory than that, so Kubernetes kills it (`OOMKilled`, exit code 137) again and again.
-3. **Prometheus notices** and fires the alert `DemoPodUnhealthy`. **Alertmanager** sends it to the agent.
-4. **The agent collects facts (read-only):** pod status, restarts, the reason it died, events, logs, the deployment settings, and error rates from Prometheus.
-5. **An LLM finds the cause.** The agent sends those facts to Groq (`openai/gpt-oss-120b`) and gets back: *"memory limit 20Mi too low, confidence high"*.
-6. **The LLM proposes one fix** (`limits.memory 20Mi → 128Mi`), and a **plain-code safety check** decides if it's allowed.
-7. **The agent opens a pull request** and **posts to Slack**: the cause, the evidence, the diff, and **Approve / Reject** buttons.
-8. **A human approves.** The agent merges the PR, Argo CD deploys the fix, and the agent says **Resolved** only after the new pod has run 3 minutes without restarting.
+| # | Who | What happens |
+|---|---|---|
+| 1 | 👤 Human | Pushes a bad change: `payments` memory set to `20Mi` in the [GitOps repo](https://github.com/AmineBarguellil7/kubesentinel-gitops) |
+| 2 | Argo CD | Deploys it. The pod needs more memory, so Kubernetes kills it again and again (`OOMKilled`, exit code 137) |
+| 3 | 🔔 Prometheus + Alertmanager | Detect the crash (`DemoPodUnhealthy`) and send the alert to the agent |
+| 4 | 🔍 Agent | Collects facts, read-only: pod status, restarts, why it died, events, logs, settings, error rates |
+| 5 | 🧠 LLM (Groq) | Finds the cause: *"memory limit 20Mi too low, confidence high"* |
+| 6 | 🛠️ LLM + ✅ safety check | The LLM proposes one fix (`limits.memory 20Mi → 128Mi`); plain code checks it is allowed |
+| 7 | 📫 Agent | Opens a pull request and posts to Slack: cause, evidence, diff, **Approve / Reject** buttons |
+| 8 | 👍 Human | Approves in Slack. The agent merges the PR |
+| 9 | 🚀 Argo CD + 🎉 Agent | Argo CD deploys the fix; the agent says **Resolved** only after 3 minutes with no restarts |
 
 ```mermaid
 flowchart LR
