@@ -21,8 +21,8 @@ This video shows one real incident: a bad memory setting crashes the `payments` 
 | 3 | 🔔 Prometheus + Alertmanager | Detect the crash (`DemoPodUnhealthy`) and send the alert to the agent |
 | 4 | 🔍 Agent | Collects facts, read-only: pod status, restarts, why it died, events, logs, settings, error rates |
 | 5 | 🧠 LLM (Groq) | Finds the cause: *"memory limit 20Mi too low, confidence high"* |
-| 6 | 🛠️ LLM + ✅ safety check | The LLM proposes one fix (`limits.memory 20Mi → 128Mi`); plain code checks it is allowed |
-| 7 | 📫 Agent | Opens a pull request and posts to Slack: cause, evidence, diff, **Approve / Reject** buttons |
+| 6 | 🛠️ LLM + ✅ safety check | The LLM proposes one fix (`limits.memory 20Mi → 128Mi`) |
+| 7 | 📫 Agent | Opens a pull request and posts to Slack: cause, evidence, the exact change (diff), **Approve / Reject** buttons |
 | 8 | 👍 Human | Approves the fix in Slack |
 | 9 | 🔀 Agent | Merges the pull request into `main` |
 | 10 | 🚀 Argo CD + 🎉 Agent | Argo CD deploys the fix; the agent says **Resolved** only after 3 minutes with no restarts |
