@@ -1,161 +1,156 @@
 # KubeSentinel
 
-Self-healing Kubernetes: an AI agent diagnoses Prometheus alerts and ships fixes as GitOps pull requests approved in Slack.
+**A self-healing Kubernetes cluster with a human in the loop.**
 
-The cluster runs only what is in the [kubesentinel-gitops](https://github.com/AmineBarguellil7/kubesentinel-gitops) repo. When a demo service breaks, the agent collects evidence, asks an LLM for the root cause, proposes a one-line change to that repo as a pull request, and posts it to Slack. A human clicks **Approve and merge**, Argo CD deploys the fix, and the agent says "Resolved" only once the rollout is healthy.
+When something breaks, an AI agent finds the cause, writes the fix as a pull request, and asks a human to approve it in Slack. After the approval, the fix is deployed automatically and the agent checks that everything is healthy again.
+
+The agent can **read** the cluster but can **never change it directly**. Every fix goes through Git, a safety check and a human.
 
 ## Demo
 
-**Video:** _coming soon_ <!-- TODO: add the video link -->
+https://github.com/user-attachments/assets/4d961b3f-6f7f-4801-9a6a-d18217147137
 
-| Slack incident message | Fix pull request | Argo CD |
-|---|---|---|
-| _screenshot placeholder_ <!-- docs/images/slack-incident.png --> | _screenshot placeholder_ <!-- docs/images/fix-pr.png --> | _screenshot placeholder_ <!-- docs/images/argocd.png --> |
+The video shows one real incident (`204775db`): a bad memory setting crashes the `payments` service, the agent posts the cause and a fix to Slack, a human approves it, and the service is healthy again. The fix is [PR #3](https://github.com/AmineBarguellil7/kubesentinel-gitops/pull/3).
 
-## Architecture
+## How it works, step by step
+
+1. **A bad change is pushed.** Someone sets the `payments` memory to `20Mi` in the [GitOps repo](https://github.com/AmineBarguellil7/kubesentinel-gitops).
+2. **Argo CD deploys it.** The pod needs more memory than that, so Kubernetes kills it (`OOMKilled`, exit code 137) again and again.
+3. **Prometheus notices** and fires the alert `DemoPodUnhealthy`. **Alertmanager** sends it to the agent.
+4. **The agent collects facts (read-only):** pod status, restarts, the reason it died, events, logs, the deployment settings, and error rates from Prometheus.
+5. **An LLM finds the cause.** The agent sends those facts to Groq (`openai/gpt-oss-120b`) and gets back: *"memory limit 20Mi too low, confidence high"*.
+6. **The LLM proposes one fix** (`limits.memory 20Mi → 128Mi`), and a **plain-code safety check** decides if it's allowed.
+7. **The agent opens a pull request** and **posts to Slack**: the cause, the evidence, the diff, and **Approve / Reject** buttons.
+8. **A human approves.** The agent merges the PR, Argo CD deploys the fix, and the agent says **Resolved** only after the new pod has run 3 minutes without restarting.
 
 ```mermaid
 flowchart LR
-    gitops[("kubesentinel-gitops<br/>(GitHub)")] -->|sync| argo[Argo CD]
-    argo -->|deploys| shop["Demo shop<br/>api → orders → payments, redis"]
+    human([Human pushes a change]) --> gitops[("GitOps repo<br/>(GitHub)")]
+    gitops -->|sync| argo[Argo CD]
+    argo -->|deploys| shop["Demo shop<br/>api → orders → payments"]
     shop -->|metrics| prom[Prometheus]
-    prom -->|alerts| am[Alertmanager]
-    am -->|webhook| agent["KubeSentinel agent<br/>LangGraph + Groq<br/>read-only tools"]
-    agent -. "get/list/watch<br/>pods, logs, events" .-> shop
-    agent -. PromQL .-> prom
-    agent -->|fix branch + PR| pr[Fix pull request]
-    agent -->|incident message| slack[Slack]
-    slack -->|Approve and merge| agent
-    pr -->|squash-merge to main| gitops
+    prom -->|alert| am[Alertmanager]
+    am -->|webhook| agent["AI agent<br/>LangGraph + Groq LLM"]
+    agent -. "read-only" .-> shop
+    agent -->|fix PR| pr[Pull request]
+    agent -->|incident| slack[Slack]
+    slack -->|Approve| agent
+    pr -->|merge| gitops
 ```
 
-Everything runs on a local [kind](https://kind.sigs.k8s.io/) cluster (1 control plane, 2 workers). Terraform creates the cluster and installs Argo CD; from then on, Argo CD deploys everything else from the GitOps repo.
+Everything runs on a local [kind](https://kind.sigs.k8s.io/) cluster (1 control plane + 2 workers). Terraform creates it and installs Argo CD. From then on, Argo CD deploys everything from the GitOps repo.
 
-## How it works
+## Inside the agent
 
-1. **Alert.** Prometheus evaluates three demo rules (`DemoServiceDown`, `DemoHighErrorRate`, `DemoPodUnhealthy`). Alertmanager groups `namespace="demo"` alerts by namespace and sends them to the agent's webhook.
-2. **Evidence.** The agent opens one incident per problem and gathers evidence with read-only tools: pod status and last termination reason, recent logs, events, deployments and Prometheus queries.
-3. **Diagnosis.** A LangGraph pipeline sends the evidence and the service call chain to Groq (`openai/gpt-oss-120b`, temperature 0, structured output). Code works out the first broken service in the chain; if the model blames another service, it is asked again, and the code's answer wins with low confidence.
-4. **Fix proposal.** The LLM proposes one change to a manifest. A plain-code reviewer checks it against an allow-list. If it passes, the agent commits it to a `fix/<alert>-<incident>` branch and opens a pull request.
-5. **Approval.** The Slack message shows the diagnosis, the diff and two buttons. An allowed approver clicks **Approve and merge** (squash-merge) or **Reject** (close the PR). Slack runs over Socket Mode, so there is no public endpoint.
-6. **Deploy and verify.** Argo CD syncs the merged commit. The agent checks that the new value is live, that the rollout is healthy with no restarts for 3 minutes, and that the alerts have cleared. Only then does it post "Resolved".
+The agent is one Python pod. Two pieces do the work:
+
+- **FastAPI is the front door.** It receives the alert from Alertmanager on `/alert` and starts an incident.
+- **LangGraph is the checklist.** It runs the steps in order and passes one shared "case file" from step to step:
+
+```
+evidence → diagnose → propose_fix → review → open PR → post to Slack
+```
+
+If a step fails, the graph takes another path. For example, if the fix is rejected, it skips the PR and only posts the diagnosis. If Groq is down, it posts the raw evidence.
+
+**What the LLM gets and gives back.** The agent sends the alert, the facts it collected and the service chain (`api → orders → payments`). The LLM must answer in a fixed format: suspected service, confidence, severity, root cause, evidence and suggested fix. The Slack message is that answer, laid out with buttons.
+
+**Two checks so the AI can't go wrong alone:**
+- **Call-chain check.** The code also works out which service is broken itself (not just failing because of another one). If the LLM blames a different service, it is asked again, and the code's answer wins with low confidence.
+- **Safety review (no AI).** A fix becomes a PR only if every rule passes: the file is a Deployment in `apps/demo/`, the field is on the allow-list (replicas 1–5, image tag, CPU/memory, env values, probe paths/ports), the old value matches `main`, and the change is at most 4 lines. Anything else gets a diagnosis in Slack but no PR, and a human fixes it.
+
+## Tools
+
+| Part | Tools | What they do here |
+|---|---|---|
+| Infrastructure | Terraform, kind, Kubernetes, Helm | Build the cluster and install the platform as code |
+| GitOps | Argo CD | Keep the cluster identical to the GitOps repo |
+| Demo shop | Node.js + Express, Redis, Docker | Three small services to break and heal |
+| Monitoring | Prometheus, Alertmanager, kube-state-metrics, metrics-server | Detect the problem and call the agent |
+| AI agent | Python, FastAPI, LangGraph, Groq (`openai/gpt-oss-120b`) | Collect facts, find the cause, propose a fix |
+| Changes | GitHub API, ruamel.yaml | Edit the manifest cleanly, open and merge the PR |
+| Approval | Slack (Bolt, Socket Mode, Block Kit) | Incident message with Approve / Reject buttons |
+| Memory and tests | SQLite, pytest, promtool | Remember incidents after a restart; 116 agent tests; alert rule tests |
+| CI | GitHub Actions, GHCR | Test the services and build the images on every push |
 
 ## Results
 
-End-to-end tests on the kind cluster, 2026-11-27 to 2026-11-30. Every number comes from agent logs, Argo CD, Kubernetes events, Prometheus or git history. Full timelines, problems found and the fixes made: [docs/test-results.md](docs/test-results.md).
+Real end-to-end runs on the kind cluster, 2026-11-27 to 2026-11-30, plus the recorded video run on 2026-12-02.
 
-| Scenario | Alert | Agent diagnosis | Fix | Time to diagnosis | Time to recovery |
-|---|---|---|---|---|---|
-| payments scaled to 0, run 1 (v1) | `DemoServiceDown`, `DemoHighErrorRate` ×2 | None: Groq returned 404 for the model. The raw-evidence fallback was posted. | Manual revert in Git (no fix PRs in v1) | — (fallback posted 5.2s after the alert) | — (not measured) |
-| payments scaled to 0, run 2 (v1) | `DemoServiceDown`, `DemoHighErrorRate` ×2 | payments, high, for 2 of 3 alerts. The api alert blamed `orders` (fixed in v2 by the call-chain check). | Manual revert in Git | 6.0s, 3.0s, 2.1s | 3m 36s from restore deployed to the last "Resolved" |
-| payments memory limit 20Mi, OOMKilled (v2) | `DemoPodCrashLooping` | payments, high: OOMKilled, limit 20Mi too low | PR #1: memory limit 20Mi → 128Mi, approved in Slack | 4.5s (Slack message at 7.7s) | about 6m 42s, alert first firing → new pod Ready (2m 22s after merge) |
-| Bad image tag `:v9-broken` on payments (v2 + fixes) | `DemoPodUnhealthy` | payments, high: non-existent image tag, ImagePullBackOff | PR #2: image `:v9-broken` → `:dev`, approved in Slack | 6.6s (Slack message at 14.4s) | 6m 37s, first alert → rollout healthy (2m 52s after merge) |
+| Failure | Fix | Alert → Slack message |
+|---|---|---|
+| Memory limit `20Mi` (OOMKilled) | [PR #1](https://github.com/AmineBarguellil7/kubesentinel-gitops/pull/1): limit → `128Mi` | 7.7 s |
+| Image tag that doesn't exist (ImagePullBackOff) | [PR #2](https://github.com/AmineBarguellil7/kubesentinel-gitops/pull/2): image → `:dev` | 14.4 s |
+| Memory limit `20Mi` (OOMKilled), **the video** | [PR #3](https://github.com/AmineBarguellil7/kubesentinel-gitops/pull/3): limit → `128Mi` | 30.1 s |
 
-The recovery times include the time a human took to click Approve (2m 42s in the bad-image test). In the bad-image test the old payments pod stayed Ready throughout, so the time measures the failed rollout, not an outage.
+**About the times:** "Alert → Slack" is the agent's own work, from receiving the alert to posting the diagnosis and a reviewed fix PR. The full recovery takes longer because it also includes the human reviewing and approving (on purpose), Argo CD syncing, and the 3-minute stability check. In the video run, approval → deployed took 1 min 11 s and approval → healthy took 1 min 51 s.
 
-Resilience checks:
+The first tests found real bugs, all fixed and retested: a "Resolved" posted before the fix was live, 8 Slack messages for one problem after a restart, and an Argo CD sync stuck on a broken commit.
 
-| Check | Result |
+## Design choices
+
+- **AI proposes, code checks, a human decides.** The agent never pushes to `main` and never changes the cluster.
+- **Read-only access.** The agent can only `get/list/watch` pods, logs, events, deployments and replicasets in the `demo` namespace. It can't read Secrets.
+- **Only approved people can click.** `SLACK_APPROVERS` lists the allowed Slack users, and each button works once.
+- **One incident per problem.** Repeated alerts join the open incident: one Slack message, at most one PR.
+- **Honest "Resolved".** A crash-looping pod can look fine for a moment, so the agent waits 3 minutes with no restarts before saying it's fixed.
+- **Small LLM budget.** About 3K tokens per incident, within Groq's free tier.
+
+## Quick start
+
+You need Docker, Terraform ≥ 1.5, kubectl and make.
+
+```bash
+make cluster-up       # create the kind cluster + Argo CD (Argo CD then deploys the GitOps repo)
+make images           # build the demo and agent images and load them into kind
+make agent-secrets    # create the agent's Secret from your key files and restart the agent
+make gitops-status    # check everything is Synced / Healthy
+make agent-demo-logs  # watch the agent, one line per step
+```
+
+To try it, commit a breaking change to `apps/demo/payments.yaml` in the GitOps repo (for example memory `20Mi`), then run `make load DURATION=10m` to send test traffic. `make help` lists every command; `make cluster-down` deletes everything.
+
+<details>
+<summary>Keys the agent needs (one file each in <code>~/.secrets/</code>, never in Git)</summary>
+
+| File | What it is |
 |---|---|
-| Argo CD retry with an invalid commit, then a fix commit | Fix deployed 39s after the push, with no manual refresh or terminate |
-| Agent pod deleted while an incident awaited approval | Incident reloaded from SQLite and reconciled with GitHub in about 2s; the later approval click worked |
-| One incident per problem (bad-image test) | One incident, one message, one PR, 0 re-fires |
-| Agent unit tests | 104 passed |
-| `promtool test rules` on the demo alerts | Passed |
+| `groq_api_key` | Groq API key ([console.groq.com/keys](https://console.groq.com/keys)) |
+| `slack_bot_token` | Slack bot token, scope `chat:write` |
+| `slack_app_token` | Slack app-level token, scope `connections:write` (Socket Mode on) |
+| `slack_channel_id` | ID of the incident channel |
+| `github_token` | Fine-grained GitHub token for the GitOps repo **only** (Contents + Pull requests) |
 
-The OOMKilled test found real bugs: a "Resolved" posted before the fix was deployed, 8 incident messages for one problem after a restart, and an Argo CD sync stuck on an invalid revision. All three were fixed and retested in the bad-image and resilience tests. Details are in [docs/test-results.md](docs/test-results.md).
+Other settings (`GROQ_MODEL`, `SLACK_APPROVERS`, …) are in `apps/agent/deployment.yaml` in the GitOps repo.
 
-## Design decisions
+Run the agent tests: `cd agent && pip install -r requirements-dev.txt && python -m pytest -q`
+</details>
 
-- **Fixes only through GitOps pull requests.** The agent never touches the cluster or `main`. It writes only to `fix/*` branches of the GitOps repo, and `main` changes only when a human approves the merge. Every fix is reviewed, versioned and revertible.
-- **Read-only cluster access.** The agent's ServiceAccount has a Role in `demo` with `get/list/watch` on pods, pods/log, events, deployments and replicasets. No Secrets, no write verbs, no ClusterRole. Only environment variable names are collected, never values.
-- **Deterministic reviewer with an allow-list.** The LLM proposes; plain code decides. Allowed: `replicas` (1–5), the image tag, CPU/memory requests and limits, literal env values and httpGet probe paths/ports, in a Deployment under `apps/demo/`. The old value must match `main` and the diff must be at most 4 lines. A reused PR must contain exactly the reviewed change.
-- **Approvals restricted to approvers.** `SLACK_APPROVERS` lists the Slack user IDs allowed to click. Each button works once. Buttons disappear when the incident closes, and a click on an unknown or closed incident changes nothing.
-- **One incident per problem.** Alertmanager groups demo alerts by namespace. An alert that fires again within 30 minutes for the same service and cause rejoins the open incident. One incident means one Slack message, one diagnosis and at most one PR. Incidents are stored in SQLite, so a restart doesn't create duplicates.
-- **Honest "Resolved".** Alerts can clear while a pod is still crash-looping (CrashLoopBackOff backoff). "Resolved" therefore requires a merged fix that is live, a healthy rollout with no restarts for 3 minutes, and cleared alerts. If alerts clear without a fix, the agent says so.
-- **Liveness vs readiness.** `orders` has `/livez` (process alive) for liveness and `/health` (Redis and payments reachable) for readiness. A failing dependency takes the pod out of the Service instead of restarting it in a loop, so the alerts point at the real cause.
-- **Graceful degradation.** If Groq is down, rate-limited or returns bad output, the incident is still posted with the raw evidence ("AI diagnosis unavailable"). Run 1 above is a real example.
-- **Small LLM budget.** About 3K tokens per incident, which fits Groq's free tier.
-- **MVP trade-offs (fits a 12 GB RAM laptop).**
-  - Loki and Alloy (logs) were removed; the agent reads pod logs from the Kubernetes API instead.
-  - Chaos Mesh was removed; scenarios are plain Git commits that break a manifest, which also tests the GitOps path.
-  - Grafana is off (one-line switch); the dashboard JSON stays in the GitOps repo.
-  - Prometheus keeps 2 days of metrics on `emptyDir`, and every pod has small requests and limits.
-  - SQLite on a 64Mi volume instead of a database server; one agent replica.
-  - Images are built locally and loaded into kind instead of being pulled from a registry.
+## Security
 
-## Tech stack
-
-- **Cluster:** kind, Terraform (`tehcyx/kind` provider), Argo CD (Helm chart, app of apps)
-- **Demo shop:** Node.js services `api`, `orders`, `payments`, plus Redis; Docker
-- **Observability:** kube-prometheus-stack (Prometheus, Alertmanager, kube-state-metrics, node-exporter), metrics-server, promtool tests
-- **Agent:** Python 3.12, FastAPI, LangGraph, LangChain Groq (`openai/gpt-oss-120b`), Kubernetes Python client, Slack Bolt (Socket Mode), GitHub REST API, ruamel.yaml, SQLite, pytest
-- **CI:** GitHub Actions (service smoke tests, image builds, docker compose checkout test)
+- **No keys or tokens in Git.** They live in local files and a Kubernetes Secret. `make agent-secrets` sends them straight to the cluster without writing them to disk.
+- **Least privilege.** Read-only cluster access, a GitHub token limited to the GitOps repo, and a non-root agent container.
+- **Untrusted input.** Logs and events are sent to the LLM as data, never as instructions, and nothing it suggests runs without the safety review and a human.
 
 ## Repository layout
 
 ```
-agent/          KubeSentinel agent (FastAPI + LangGraph) and its tests
-services/       demo-api, demo-orders, demo-payments (Node.js)
-infra/terraform kind cluster + Argo CD + root app
-chaos/load/     in-cluster load generator (make load)
-docs/           test results
+agent/            the AI agent (FastAPI + LangGraph) and its tests
+services/         the demo services: api, orders, payments (Node.js)
+infra/terraform/  kind cluster + Argo CD
+chaos/load/       test traffic generator (make load)
+docs/             test results
 ```
 
-Kubernetes manifests live in [kubesentinel-gitops](https://github.com/AmineBarguellil7/kubesentinel-gitops), not here.
+The Kubernetes manifests live in [kubesentinel-gitops](https://github.com/AmineBarguellil7/kubesentinel-gitops).
 
-## Quick start
+## Limits and next steps
 
-Prerequisites: Docker, Terraform ≥ 1.5, kubectl, make, and network access to GitHub.
-
-```bash
-make cluster-up      # kind cluster + Argo CD + root app (Argo CD then deploys the GitOps repo)
-make images          # build the demo and agent images and load them into kind
-make agent-secrets   # create the agent's Secret from ~/.secrets and restart the agent
-make gitops-status   # Argo CD applications: expect Synced / Healthy
-make agent-logs      # follow the agent
-make agent-demo-logs # only the one-line-per-step demo stream (DEMO_LOG=true in the Deployment)
-```
-
-Break something by committing to the GitOps repo (for example a non-existent image tag in `apps/demo/payments.yaml`), and run `make load` to send traffic. `make help` lists every target; `make cluster-down` deletes the cluster.
-
-### Secrets
-
-`make agent-secrets` reads one file per secret from `~/.secrets/` (override with `SECRETS_DIR=...`):
-
-| File | What it is | Where to create it |
-|---|---|---|
-| `groq_api_key` | Groq API key | [console.groq.com/keys](https://console.groq.com/keys) |
-| `slack_bot_token` | Bot token (`xoxb-…`), scope `chat:write` | Your Slack app at [api.slack.com/apps](https://api.slack.com/apps) → OAuth & Permissions. Install the app and invite the bot to the channel. |
-| `slack_app_token` | App-level token (`xapp-…`), scope `connections:write` | Same app → Basic Information → App-Level Tokens. Enable Socket Mode and Interactivity. |
-| `slack_channel_id` | ID of the incident channel (`C…`) | Slack → channel details, at the bottom |
-| `github_token` | Fine-grained personal access token: **only** the GitOps repo, Contents and Pull requests read/write | GitHub → Settings → Developer settings → Fine-grained tokens |
-
-Non-secret settings (`GROQ_MODEL`, `SLACK_APPROVERS`, `GITOPS_REPO`, `PROMETHEUS_URL`, …) are env vars in `apps/agent/deployment.yaml` in the GitOps repo. Set `SLACK_APPROVERS` to your own Slack user ID.
-
-### Agent tests
-
-```bash
-cd agent
-pip install -r requirements-dev.txt
-python -m pytest -q
-```
-
-## Security
-
-- **No secrets in Git.** Neither repo contains a token or key. `.env`, Terraform state and the generated kubeconfig are git-ignored.
-- **How secrets are loaded:** `make agent-secrets` builds the Kubernetes Secret `kubesentinel-agent` from the files in `~/.secrets/` and pipes it straight to `kubectl apply`. Values are passed through process substitution, so they never touch the disk or the process list. The agent reads them as env vars (`envFrom`), and the settings object hides them from its `repr`.
-- **Least privilege:** read-only RBAC in one namespace; a GitHub token scoped to the GitOps repo; the agent writes only to `fix/*` branches; approvals limited to listed Slack users. The agent runs as a non-root user (UID 10001).
-- **Untrusted input:** logs and other cluster data are wrapped as untrusted text in the prompt, and nothing the LLM produces runs without passing the reviewer and a human approval.
-
-## Limitations and next steps
-
-- **GitHub App instead of a personal token:** short-lived installation tokens and a bot identity for commits and PRs.
-- **Persistent bot identity:** PRs and merges currently appear under the token owner's account.
-- **Kyverno:** policies in the cluster (resource limits, allowed image tags, no `latest`) as a second guard beside the reviewer.
-- **CI eval job:** replay recorded incidents against the diagnosis prompt in CI and score the answers; also run the agent unit tests in CI (today they run locally).
-- **Sealed Secrets** (or External Secrets) so the agent's Secret can live in Git, encrypted, instead of being created by hand.
-- Other known gaps: "Resolved" waits up to Alertmanager's 5m `group_interval` after alerts clear; one agent replica; one demo namespace; old Slack messages from the first test couldn't be marked superseded.
+- **Narrow on purpose.** The agent diagnoses any alert but only proposes fixes for a small set of safe settings. Code bugs or database problems get a diagnosis only.
+- **Tested on two failure types** so far: memory limit and bad image tag. More scripted scenarios are planned.
+- **A GitHub App with its own bot identity.** Today PRs appear under my account because the agent uses my fine-grained token.
+- **Kyverno policies** as a second guard beside the safety review.
+- **An approval reminder:** re-ping Slack or page the next person if nobody approves. Never auto-merge.
 
 ## License
 
