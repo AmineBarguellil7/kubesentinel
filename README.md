@@ -17,11 +17,11 @@ This video shows one real incident: a bad memory setting crashes the `payments` 
 | # | Who | What happens |
 |---|---|---|
 | 1 | 👤 Human | Pushes a bad change: `payments` memory set to `20Mi` in the [GitOps repo](https://github.com/AmineBarguellil7/kubesentinel-gitops) |
-| 2 | Argo CD | Deploys it. The pod needs more memory, so Kubernetes kills it again and again (`OOMKilled`, exit code 137) |
+| 2 | 🔄 Argo CD | Deploys it. The pod needs more memory, so Kubernetes kills it again and again (`OOMKilled`, exit code 137) |
 | 3 | 🔔 Prometheus + Alertmanager | Detect the crash (`DemoPodUnhealthy`) and send the alert to the agent |
 | 4 | 🔍 Agent | Collects facts, read-only: pod status, restarts, why it died, events, logs, settings, error rates |
 | 5 | 🧠 LLM (Groq) | Finds the cause: *"memory limit 20Mi too low, confidence high"* |
-| 6 | 🛠️ LLM + ✅ safety check | The LLM proposes one fix (`limits.memory 20Mi → 128Mi`) |
+| 6 | 🛠️ LLM + ✅ safety check | The LLM proposes one fix (`limits.memory 20Mi → 128Mi`); plain code checks it is allowed |
 | 7 | 📫 Agent | Opens a pull request and posts to Slack: cause, evidence, the exact change (diff), **Approve / Reject** buttons |
 | 8 | 👍 Human | Approves the fix in Slack |
 | 9 | 🔀 Agent | Merges the pull request into `main` |
@@ -55,13 +55,13 @@ The agent is one Python pod. Two pieces do the work:
 evidence → diagnose → propose_fix → review → open PR → post to Slack
 ```
 
-If a step fails, the graph takes another path. For example, if the fix is rejected, it skips the PR and only posts the diagnosis. If Groq is down, it posts the raw evidence.
+If something goes wrong, the graph takes another path. For example, if the fix is rejected, it skips the PR and only posts the diagnosis. If Groq is down, it posts the raw evidence.
 
 **What the LLM gets and gives back.** The agent sends the alert, the facts it collected and the service chain (`api → orders → payments`). The LLM must answer in a fixed format: suspected service, confidence, severity, root cause, evidence and suggested fix. The Slack message is that answer, laid out with buttons.
 
 **Two checks so the AI can't go wrong alone:**
-- **Call-chain check.** The code also works out which service is broken itself (not just failing because of another one). If the LLM blames a different service, it is asked again, and the code's answer wins with low confidence.
-- **Safety review (no AI).** A fix becomes a PR only if every rule passes: the file is a Deployment in `apps/demo/`, the field is on the allow-list (replicas 1–5, image tag, CPU/memory, env values, probe paths/ports), the old value matches `main`, and the change is at most 4 lines. Anything else gets a diagnosis in Slack but no PR, and a human fixes it.
+- **Call-chain check.** The code also works out which service is broken itself (not just failing because of another one). If the LLM blames a different service, it is asked again; if it still disagrees, the code's answer is used and marked "low confidence".
+- **Safety review (no AI).** A fix becomes a PR only if every rule passes: the file is a Deployment in `apps/demo/`, the field is on the allow-list (replicas 1–5, image tag, CPU/memory, env values, probe paths/ports), the value it replaces is really what Git (`main`) says now, and the change is at most 4 lines. Anything else gets a diagnosis in Slack but no PR, and a human fixes it.
 
 ## Tools
 
