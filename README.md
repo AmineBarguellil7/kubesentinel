@@ -26,6 +26,7 @@ This video shows one real incident: a bad memory setting crashes the `payments` 
 | 8 | 👍 Human | Approves in Slack. The agent merges the PR |
 | 9 | 🚀 Argo CD + 🎉 Agent | Argo CD deploys the fix; the agent says **Resolved** only after 3 minutes with no restarts |
 
+```mermaid
 flowchart LR
     human([Human pushes a change]) -->|"1 · push"| gitops[("GitOps repo<br/>(GitHub)")]
     gitops -->|"2 · sync (9 · sync the fix)"| argo[Argo CD]
@@ -38,6 +39,7 @@ flowchart LR
     agent -->|"7 · incident"| slack[Slack]
     slack -->|"8 · Approve"| agent
     pr -->|"8 · merge"| gitops
+```
 
 Everything runs on a local [kind](https://kind.sigs.k8s.io/) cluster (1 control plane + 2 workers). Terraform creates it and installs Argo CD. From then on, Argo CD deploys everything from the GitOps repo.
 
