@@ -23,13 +23,14 @@ This video shows one real incident: a bad memory setting crashes the `payments` 
 | 5 | 🧠 LLM (Groq) | Finds the cause: *"memory limit 20Mi too low, confidence high"* |
 | 6 | 🛠️ LLM + ✅ safety check | The LLM proposes one fix (`limits.memory 20Mi → 128Mi`); plain code checks it is allowed |
 | 7 | 📫 Agent | Opens a pull request and posts to Slack: cause, evidence, diff, **Approve / Reject** buttons |
-| 8 | 👍 Human | Approves in Slack. The agent merges the PR |
-| 9 | 🚀 Argo CD + 🎉 Agent | Argo CD deploys the fix; the agent says **Resolved** only after 3 minutes with no restarts |
+| 8 | 👍 Human | Approves the fix in Slack |
+| 9 | 🔀 Agent | Merges the pull request into `main` |
+| 10 | 🚀 Argo CD + 🎉 Agent | Argo CD deploys the fix; the agent says **Resolved** only after 3 minutes with no restarts |
 
 ```mermaid
 flowchart LR
     human([Human pushes a change]) -->|"1 · push"| gitops[("GitOps repo<br/>(GitHub)")]
-    gitops -->|"2 · sync (9 · sync the fix)"| argo[Argo CD]
+    gitops -->|"2 · sync (10 · sync the fix)"| argo[Argo CD]
     argo -->|"2 · deploys"| shop["Demo shop<br/>api → orders → payments"]
     shop -->|"3 · metrics"| prom[Prometheus]
     prom -->|"3 · alert"| am[Alertmanager]
@@ -38,7 +39,7 @@ flowchart LR
     agent -->|"7 · fix PR"| pr[Pull request]
     agent -->|"7 · incident"| slack[Slack]
     slack -->|"8 · Approve"| agent
-    pr -->|"8 · merge"| gitops
+    pr -->|"9 · merge"| gitops
 ```
 
 Everything runs on a local [kind](https://kind.sigs.k8s.io/) cluster (1 control plane + 2 workers). Terraform creates it and installs Argo CD. From then on, Argo CD deploys everything from the GitOps repo.
