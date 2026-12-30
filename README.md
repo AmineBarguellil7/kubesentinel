@@ -26,20 +26,18 @@ This video shows one real incident: a bad memory setting crashes the `payments` 
 | 8 | 👍 Human | Approves in Slack. The agent merges the PR |
 | 9 | 🚀 Argo CD + 🎉 Agent | Argo CD deploys the fix; the agent says **Resolved** only after 3 minutes with no restarts |
 
-```mermaid
 flowchart LR
-    human([Human pushes a change]) --> gitops[("GitOps repo<br/>(GitHub)")]
-    gitops -->|sync| argo[Argo CD]
-    argo -->|deploys| shop["Demo shop<br/>api → orders → payments"]
-    shop -->|metrics| prom[Prometheus]
-    prom -->|alert| am[Alertmanager]
-    am -->|webhook| agent["AI agent<br/>LangGraph + Groq LLM"]
-    agent -. "read-only" .-> shop
-    agent -->|fix PR| pr[Pull request]
-    agent -->|incident| slack[Slack]
-    slack -->|Approve| agent
-    pr -->|merge| gitops
-```
+    human([Human pushes a change]) -->|"1 · push"| gitops[("GitOps repo<br/>(GitHub)")]
+    gitops -->|"2 · sync (9 · sync the fix)"| argo[Argo CD]
+    argo -->|"2 · deploys"| shop["Demo shop<br/>api → orders → payments"]
+    shop -->|"3 · metrics"| prom[Prometheus]
+    prom -->|"3 · alert"| am[Alertmanager]
+    am -->|"3 · webhook"| agent["AI agent<br/>LangGraph + Groq LLM<br/>(4–6 · facts, cause, fix check)"]
+    agent -. "4 · read-only" .-> shop
+    agent -->|"7 · fix PR"| pr[Pull request]
+    agent -->|"7 · incident"| slack[Slack]
+    slack -->|"8 · Approve"| agent
+    pr -->|"8 · merge"| gitops
 
 Everything runs on a local [kind](https://kind.sigs.k8s.io/) cluster (1 control plane + 2 workers). Terraform creates it and installs Argo CD. From then on, Argo CD deploys everything from the GitOps repo.
 
