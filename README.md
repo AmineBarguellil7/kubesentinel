@@ -129,12 +129,6 @@ Other settings (`GROQ_MODEL`, `SLACK_APPROVERS`, …) are in `apps/agent/deploym
 Run the agent tests: `cd agent && pip install -r requirements-dev.txt && python -m pytest -q`
 </details>
 
-## Security
-
-- **No keys or tokens in Git.** They live in local files and a Kubernetes Secret. `make agent-secrets` sends them straight to the cluster without writing them to disk.
-- **Least privilege.** Read-only cluster access, a GitHub token limited to the GitOps repo, and a non-root agent container.
-- **Untrusted input.** Logs and events are sent to the LLM as data, never as instructions, and nothing it suggests runs without the safety review and a human.
-
 ## Repository layout
 
 ```
