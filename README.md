@@ -10,7 +10,7 @@ The agent can only **read** the cluster, never change it. Every fix is a reviewe
 
 https://github.com/user-attachments/assets/4a07c30c-301d-4ae1-ae0b-198f254fc890
 
-This video shows one real incident (`204775db`): a bad memory setting crashes the `payments` service, the agent posts the cause and a fix to Slack, a human approves it, and the service is healthy again. The fix is [PR #3](https://github.com/AmineBarguellil7/kubesentinel-gitops/pull/3).
+This video shows one real incident: a bad memory setting crashes the `payments` service, the agent posts the cause and a fix to Slack, a human approves it, and the service is healthy again. The fix is [PR #3](https://github.com/AmineBarguellil7/kubesentinel-gitops/pull/3).
 
 ## How it works, step by step
 
