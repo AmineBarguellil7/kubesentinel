@@ -141,14 +141,6 @@ docs/             test results
 
 The Kubernetes manifests live in [kubesentinel-gitops](https://github.com/AmineBarguellil7/kubesentinel-gitops).
 
-## Limits and next steps
-
-- **Narrow on purpose.** The agent diagnoses any alert but only proposes fixes for a small set of safe settings. Code bugs or database problems get a diagnosis only.
-- **Tested on two failure types** so far: memory limit and bad image tag. More scripted scenarios are planned.
-- **A GitHub App with its own bot identity.** Today PRs appear under my account because the agent uses my fine-grained token.
-- **Kyverno policies** as a second guard beside the safety review.
-- **An approval reminder:** re-ping Slack or page the next person if nobody approves. Never auto-merge.
-
 ## License
 
 See [LICENSE.txt](LICENSE.txt).
