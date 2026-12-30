@@ -42,7 +42,7 @@ flowchart LR
     pr -->|"9 · merge"| gitops
 ```
 
-Everything runs on a local [kind](https://kind.sigs.k8s.io/) cluster (1 control plane + 2 workers). Terraform creates it and installs Argo CD. From then on, Argo CD deploys everything from the GitOps repo.
+Everything runs on a local Kubernetes cluster ([kind](https://kind.sigs.k8s.io/): 1 control plane + 2 workers) created by Terraform. Argo CD then deploys everything from the GitOps repo.
 
 ## Inside the agent
 
