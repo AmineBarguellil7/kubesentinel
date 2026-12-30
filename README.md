@@ -94,7 +94,6 @@ The first tests found real bugs, all fixed and retested: a "Resolved" posted bef
 - **Only approved people can click.** `SLACK_APPROVERS` lists the allowed Slack users, and each button works once.
 - **One incident per problem.** Repeated alerts join the open incident: one Slack message, at most one PR.
 - **Honest "Resolved".** A crash-looping pod can look fine for a moment, so the agent waits 3 minutes with no restarts before saying it's fixed.
-- **Small LLM budget.** About 3K tokens per incident, within Groq's free tier.
 
 ## Quick start
 
