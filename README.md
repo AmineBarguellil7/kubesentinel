@@ -7,6 +7,7 @@ When something breaks, an AI agent finds the cause, writes the fix as a pull req
 The agent can **read** the cluster but can **never change it directly**. Every fix goes through Git, a safety check and a human.
 
 ## Demo
+
 https://github.com/user-attachments/assets/4a07c30c-301d-4ae1-ae0b-198f254fc890
 
 This video shows one real incident (`204775db`): a bad memory setting crashes the `payments` service, the agent posts the cause and a fix to Slack, a human approves it, and the service is healthy again. The fix is [PR #3](https://github.com/AmineBarguellil7/kubesentinel-gitops/pull/3).
