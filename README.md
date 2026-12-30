@@ -2,9 +2,9 @@
 
 **A self-healing Kubernetes cluster with a human in the loop.**
 
-When something breaks, an AI agent finds the cause, writes the fix as a pull request, and asks a human to approve it in Slack. After the approval, the fix is deployed automatically and the agent checks that everything is healthy again.
+When a service breaks, an AI agent finds the cause and proposes a fix as a pull request on GitHub. A human approves it in Slack, the fix is deployed automatically, and the agent checks that the service is healthy again.
 
-The agent can **read** the cluster but can **never change it directly**. Every fix goes through Git, a safety check and a human.
+The agent can only **read** the cluster, never change it. Every fix is a reviewed pull request that passes a code safety check and needs a human's approval.
 
 ## Demo
 
